@@ -1,0 +1,686 @@
+from __future__ import annotations
+
+import base64
+import json
+import re
+
+import pytest
+from _support import random_bytes, seeded
+
+from byte_atlas import bn_adapter as adapter
+from byte_atlas.core import hilbert, png_reader, renderer
+from byte_atlas.core.errors import InputError
+
+
+def _pngs_from_html(html_text):
+    return [base64.b64decode(match) for match in re.findall(r'src="data:image/png;base64,([A-Za-z0-9+/=]+)"', html_text)]
+
+
+def _view(bn, size=3000, **kwargs):
+    rng = seeded(size)
+    data = bytes(size // 2) + random_bytes(rng, size - size // 2)
+    kwargs.setdefault("filename", "/samples/sample.exe")
+    return bn.BinaryView(data, 0x400000, **kwargs)
+
+
+def _set(bn, key, value):
+    settings = bn.Settings()
+    if isinstance(value, bool):
+        assert settings.set_bool(key, value)
+    elif isinstance(value, str):
+        assert settings.set_string(key, value)
+    elif isinstance(value, float):
+        assert settings.set_double(key, value)
+    else:
+        assert settings.set_integer(key, value)
+
+
+def _messages(bn):
+    return [text for _, text, _ in bn.MESSAGES]
+
+
+@pytest.fixture(autouse=True)
+def _forget_images():
+    from byte_atlas import plugin as module
+
+    module._LAST.clear()
+    yield
+    module._LAST.clear()
+
+
+# -- settings -----------------------------------------------------------------
+
+
+def test_every_setting_registers_cleanly(plugin, bn):
+    assert bn.Settings.groups == {"byteatlas": "Byte Atlas"}
+    assert set(bn.Settings.schema) == {key for key, _ in plugin.SETTINGS}
+    assert bn.Settings.rejected == []
+    for key, properties in plugin.SETTINGS:
+        assert key.startswith("byteatlas.")
+        assert json.loads(json.dumps(properties)) == bn.Settings.schema[key]
+
+
+def test_defaults_match_the_config_defaults(plugin):
+    assert plugin.load_config() == plugin.Config()
+    config = plugin.Config()
+    assert (config.order, config.window, config.source, config.max_bytes) == (9, 256, "file", 64 * 1024 * 1024)
+    assert (config.region_block, config.region_threshold, config.region_limit) == (1024, 7.2, 1000)
+    assert config.save_images is False
+    assert (config.region_merge_gap, config.annotate_tags, config.include_unbacked) == (0, True, False)
+    assert (config.draw_boundaries, config.class_blend) == (True, False)
+
+
+def test_custom_settings_are_read(plugin, bn):
+    for key, value in (("byteatlas.hilbertOrder", 4), ("byteatlas.entropyWindow", 64), ("byteatlas.source", "view"),
+                       ("byteatlas.maxBytes", 8192), ("byteatlas.saveImages", True), ("byteatlas.regionBlockSize", 256),
+                       ("byteatlas.regionThreshold", 6.25), ("byteatlas.regionLimit", 3)):
+        _set(bn, key, value)
+    assert plugin.load_config() == plugin.Config(4, 64, "view", 8192, True, 256, 6.25, 3)
+    for key, value in (("byteatlas.regionMergeGap", 2), ("byteatlas.annotateTags", False),
+                       ("byteatlas.includeUnbacked", True), ("byteatlas.drawBoundaries", False),
+                       ("byteatlas.classBlend", True)):
+        _set(bn, key, value)
+    assert plugin.load_config() == plugin.Config(4, 64, "view", 8192, True, 256, 6.25, 3, 2, False, True, False, True)
+
+
+def test_out_of_range_settings_are_clamped(plugin, bn):
+    for key, value in (("byteatlas.hilbertOrder", 99), ("byteatlas.entropyWindow", 1), ("byteatlas.maxBytes", 0),
+                       ("byteatlas.regionThreshold", 9.5), ("byteatlas.regionLimit", -4), ("byteatlas.source", "disk"),
+                       ("byteatlas.regionMergeGap", 1000)):
+        _set(bn, key, value)
+    config = plugin.load_config()
+    assert (config.order, config.window, config.max_bytes) == (10, 16, 4096)
+    assert (config.region_threshold, config.region_limit, config.source) == (8.0, 1, "file")
+    assert config.region_merge_gap == 64
+
+
+def test_broken_settings_fall_back_to_defaults(plugin, bn, monkeypatch):
+    bn.Settings.values["byteatlas.hilbertOrder"] = float("nan")
+
+    def explode(self, key, resource=None):
+        raise RuntimeError("settings backend unavailable")
+
+    assert plugin.load_config().order == 9
+    monkeypatch.setattr(bn.Settings, "get_double", explode)
+    monkeypatch.setattr(bn.Settings, "get_string", explode)
+    monkeypatch.setattr(bn.Settings, "get_bool", explode)
+    assert plugin.load_config() == plugin.Config()
+
+
+def test_unregistered_settings_give_defaults(bn):
+    from byte_atlas import plugin as module
+
+    assert not bn.Settings.schema
+    assert module.load_config() == module.Config()
+
+
+def test_settings_descriptions_explain_the_relative_threshold(plugin):
+    properties = dict(plugin.SETTINGS)
+    threshold = properties["byteatlas.regionThreshold"]["description"]
+    assert "random data scores 8.0 at any block size" in threshold and "7.2 in 256-byte blocks" in threshold
+    assert "samples" in properties["byteatlas.maxBytes"]["description"]
+
+
+# -- Hilbert maps ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", renderer.MODES)
+def test_hilbert_map_of_the_file(plugin, bn, mode):
+    _set(bn, "byteatlas.hilbertOrder", 5)
+    bv = _view(bn, raw=b"MZ" + random_bytes(seeded(1), 2000))
+    job = plugin.render_hilbert_map(bv, mode)
+    assert job.outcome == "done" and job.finished
+    ((kind, title, html_text, text),) = bv.reports
+    assert kind == "html" and title.startswith("Byte Atlas: ") and title.endswith(" map - sample.exe")
+    image = png_reader.read_png(plugin.last_image(bv).png)
+    assert (image.width, image.height) == (32, 32)
+    assert image.transparent == renderer.BACKGROUND  # 2002 bytes leave part of the 1024 pixels empty
+    assert 'file "sample.exe"' in text and "2,002 bytes" in text
+    assert "transparent (they show the report background)" in text
+    assert any("(100%)" in line for line in job.progress_history)
+    percents = [int(re.search(r"\((\d+)%\)", line).group(1)) for line in job.progress_history]
+    assert percents == sorted(percents)  # one rising figure, never back to 0%
+    tiles = _pngs_from_html(html_text)
+    assert len(tiles) == 16 * 16 and png_reader.read_png(tiles[0]).width == 2
+    assert html_text.count('href="binaryninja://?expr=') >= 1
+
+
+def test_hilbert_map_tiles_link_to_mapped_addresses(plugin, bn):
+    _set(bn, "byteatlas.hilbertOrder", 4)
+    raw = bytes(0x100) + random_bytes(seeded(3), 0x700)
+    bv = bn.BinaryView(segments=[(0x401000, raw[0x100:], 0x100)], raw=raw, filename="pe.exe",
+                       sections=[bn.Section(".text", 0x401000, 0x700)])
+    plugin.render_hilbert_map(bv, "entropy")
+    _, title, html_text, text = bv.reports[0]
+    assert title == "Byte Atlas: entropy map - pe.exe"
+    assert 'href="binaryninja://?expr=0x401000"' in html_text  # the tile holding the start of .text
+    assert "click to go to 0x401000" in html_text
+    assert "not mapped (headers)" in text and ".text" in text
+    assert "[0x100, 0x800)" in text and "[0x401000, 0x401700)" in text
+    assert "1 section or segment boundary is outlined" in text
+
+
+def test_hilbert_map_of_the_mapped_view(plugin, bn):
+    _set(bn, "byteatlas.hilbertOrder", 4)
+    _set(bn, "byteatlas.source", "view")
+    bv = bn.BinaryView(segments=[(0x2000, b"B" * 100), (0x1000, b"\x00" * 100)], filename="fw.bin", raw=b"ignored")
+    job = plugin.render_hilbert_map(bv, "class")
+    assert job.outcome == "done"
+    _, _, html_text, text = bv.reports[0]
+    assert 'mapped segments of "fw.bin"' in text and "200 bytes" in text
+    image = png_reader.read_png(plugin.last_image(bv).png)
+    assert image.pixel(0, 0) == (0, 0, 0)  # the zero-filled segment at 0x1000 comes first
+    assert "[0x2000, 0x2064)" in text and "address gaps between them (1)" in text
+
+
+def test_zero_fill_is_drawn_in_its_own_colour_when_included(plugin, bn):
+    _set(bn, "byteatlas.hilbertOrder", 4)
+    _set(bn, "byteatlas.source", "view")
+    bv = bn.BinaryView(segments=[(0x1000, b"\x41" * 64, 0, 256)], raw=b"\x41" * 64)
+    plugin.render_hilbert_map(bv, "class")
+    assert "zero-fill memory" in bv.reports[0][3] and "64 bytes" in bv.reports[0][3]
+    _set(bn, "byteatlas.includeUnbacked", True)
+    plugin.render_hilbert_map(bv, "class")
+    image = png_reader.read_png(plugin.last_image(bv).png)
+    x, y = hilbert.d2xy(16, 200)
+    assert image.pixel(x, y) == (96, 0, 96)
+    assert "(.bss)" in bv.reports[1][3]
+
+
+def test_hilbert_map_of_a_selection(plugin, bn):
+    _set(bn, "byteatlas.hilbertOrder", 3)
+    bv = _view(bn, raw=b"raw")
+    job = plugin._selection_value(bv, 0x400010, 0x40)
+    assert job.outcome == "done"
+    _, title, html_text, text = bv.reports[0]
+    assert title == "Byte Atlas: byte value map - sample.exe [0x400010, 0x400050)"
+    assert 'selection [0x400010, 0x400050) of "sample.exe"' in text
+    image = png_reader.read_png(plugin.last_image(bv).png)
+    assert (image.width, image.height) == (8, 8)
+
+
+def test_selection_across_a_gap_keeps_both_sides(plugin, bn):
+    _set(bn, "byteatlas.hilbertOrder", 3)
+    bv = bn.BinaryView(segments=[(0x1000, b"a" * 16), (0x3000, b"b" * 16)], filename="gap.bin")
+    plugin._selection_class(bv, 0x1008, 0x2010)
+    text = bv.reports[0][3]
+    assert "24 bytes" in text and "8,184 bytes of the selection are not in any segment and were skipped." in text
+
+
+def test_large_sources_are_sampled_across_their_whole_length(plugin, bn):
+    _set(bn, "byteatlas.hilbertOrder", 3)
+    _set(bn, "byteatlas.maxBytes", 4096)
+    raw = bytes(6000) + random_bytes(seeded(2), 6000)
+    bv = _view(bn, raw=raw)
+    plugin.render_hilbert_map(bv, "class")
+    text = bv.reports[0][3]
+    assert "12,000 bytes (11.7 KiB)" in text and "evenly spaced samples of 64 bytes per pixel" in text
+    assert "every pixel was computed from 64 bytes in the middle of its chunk" in text
+    # 188 bytes per pixel: a 256-byte entropy sample would hold whole chunks, so the entropy map reads them all
+    plugin.render_hilbert_map(bv, "entropy")
+    text = bv.reports[1][3]
+    assert "more than byteatlas.maxBytes (4,096), but samples that fit it would have been shorter" in text
+    assert re.search(r"^Bytes read +12,000 bytes \(11\.7 KiB\) \(every byte\)$", text, re.M)
+    assert re.search(r"^Entropy window +256 bytes$", text, re.M)
+    image = png_reader.read_png(plugin.last_image(bv).png)
+    last = hilbert.d2xy(8, 63)
+    assert image.pixel(*last)[0] > 200  # the random end of the file is drawn, not cut off
+    plugin.render_digraph_map(bv)
+    assert "pairs were counted in evenly spaced samples" in bv.reports[2][3]
+
+
+def test_sampled_entropy_maps_keep_a_meaningful_window(plugin, bn):
+    _set(bn, "byteatlas.hilbertOrder", 3)
+    _set(bn, "byteatlas.maxBytes", 4096)
+    raw = (b"text " * 4000)[:9600] + random_bytes(seeded(4), 9600)  # 300 bytes per pixel
+    bv = _view(bn, raw=raw)
+    plugin.render_hilbert_map(bv, "entropy")
+    text = bv.reports[0][3]
+    assert "evenly spaced samples of 256 bytes per pixel" in text  # not 4096 // 64 = 64
+    assert "Entropy samples are never shorter than 256 bytes" in text and "Warning" not in text
+    html_text = bv.reports[0][2]
+    assert re.findall(r'valign="bottom"><small>(\d+)</small>', html_text) == [str(x) for x in range(8)]
+    assert "read x and y off the edge labels" in html_text
+    image = png_reader.read_png(plugin.last_image(bv).png)
+    assert image.pixel(*hilbert.d2xy(8, 0))[0] < 128  # ASCII text is not shown as random
+    assert image.pixel(*hilbert.d2xy(8, 63))[0] > 200
+    _set(bn, "byteatlas.entropyWindow", 4096)
+    plugin.render_hilbert_map(bv, "entropy")
+    text = bv.reports[1][3]
+    assert "Warning: the entropy window was shortened from the configured 4,096 bytes to 256 bytes" in text
+
+
+def test_empty_source_is_reported_in_a_message_box(plugin, bn):
+    bv = bn.BinaryView(filename="empty.bin")
+    job = plugin.render_hilbert_map(bv, "entropy")
+    assert job.outcome == "empty" and not bv.reports
+    assert _messages(bn) == ['Nothing to render: file "empty.bin" holds no readable bytes.']
+    job = plugin.render_digraph_map(bv)
+    assert job.outcome == "empty" and not bv.reports
+    assert plugin.show_high_entropy_regions(bv).outcome == "empty"
+
+
+def test_unreadable_bytes_are_noted(plugin, bn, monkeypatch):
+    _set(bn, "byteatlas.hilbertOrder", 3)
+    bv = _view(bn, raw=b"x" * 100)
+    monkeypatch.setattr(bv.file.raw, "read", lambda addr, length: b"x" * min(length, 60) if addr < 60 else b"")
+    plugin.render_hilbert_map(bv, "value")
+    plugin.render_digraph_map(bv)
+    plugin.show_high_entropy_regions(bv)
+    for report in bv.reports:
+        assert "40 bytes could not be read and were treated as zero bytes." in report[3]
+
+
+def test_images_can_be_saved(plugin, bn, tmp_path):
+    _set(bn, "byteatlas.hilbertOrder", 4)
+    _set(bn, "byteatlas.saveImages", True)
+    bv = _view(bn, raw=b"\x00\x01" * 300)
+    bn.queue_response("save_filename", str(tmp_path / "entropy"))
+    job = plugin.render_hilbert_map(bv, "entropy")
+    assert job.outcome == "done"
+    assert bn.PROMPTS == [("save_filename", "Save image as")]
+    saved = tmp_path / "entropy.png"
+    text = bv.reports[0][3]
+    assert saved.read_bytes() == plugin.last_image(bv).png
+    assert f"Saved as {saved}" in text
+    bn.queue_response("save_filename", (str(tmp_path / "pairs.PNG")).encode("utf-8"))
+    plugin.render_digraph_map(bv)
+    assert png_reader.read_png((tmp_path / "pairs.PNG").read_bytes()).width == 256
+
+
+def test_cancelled_or_failed_saves_still_show_the_report(plugin, bn, tmp_path):
+    _set(bn, "byteatlas.hilbertOrder", 3)
+    _set(bn, "byteatlas.saveImages", True)
+    bv = _view(bn, raw=b"abc" * 50)
+    bn.queue_response("save_filename", None)
+    assert plugin.render_hilbert_map(bv, "value").outcome == "done"
+    bn.queue_response("save_filename", "   ")
+    assert plugin.render_hilbert_map(bv, "value").outcome == "done"
+    bn.queue_response("save_filename", str(tmp_path / "missing" / "x.png"))
+    assert plugin.render_hilbert_map(bv, "value").outcome == "done"
+    bn.queue_response("save_filename", RuntimeError("dialog crashed"))
+    assert plugin.render_hilbert_map(bv, "value").outcome == "done"
+    texts = [report[3] for report in bv.reports]
+    assert len(texts) == 4 and all("Saved as" not in text for text in texts)
+    assert "Not saved: no file name was given." in texts[0] and "Not saved: no file name was given." in texts[1]
+    assert "Not saved: could not write" in texts[2]
+    assert "Not saved: could not ask for a file name (dialog crashed)." in texts[3]
+    assert any(level == "error" and "could not save" in text for level, text, _ in bn.LOG)
+    assert any(level == "warn" and "could not ask for a file name" in text for level, text, _ in bn.LOG)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_save_last_image(plugin, bn, tmp_path):
+    bv = _view(bn, raw=b"abcd" * 100)
+    assert plugin._saved_is_valid(bv) is False
+    assert plugin.save_last_image(bv) is None
+    assert "There is no image of this view to save yet" in _messages(bn)[-1]
+    plugin.render_digraph_map(bv)
+    assert plugin._saved_is_valid(bv) is True
+    bn.queue_response("save_filename", str(tmp_path / "pairs"))
+    written = plugin.save_last_image(bv)
+    assert written == str(tmp_path / "pairs.png")
+    assert (tmp_path / "pairs.png").read_bytes() == plugin.last_image(bv).png
+    assert _messages(bn)[-1].startswith("Byte Atlas: byte-pair map - sample.exe: Saved as ")
+    bn.queue_response("save_filename", None)
+    assert plugin.save_last_image(bv) is None
+    bn.queue_response("save_filename", str(tmp_path / "no" / "such" / "dir.png"))
+    assert plugin.save_last_image(bv) is None
+    assert _messages(bn)[-1].startswith("Not saved: could not write")
+    assert plugin.last_image(None) is None
+
+
+def test_remembered_images_are_bounded(plugin, bn):
+    _set(bn, "byteatlas.hilbertOrder", 1)
+    views = [_view(bn, raw=b"ab") for _ in range(plugin.MAX_REMEMBERED + 3)]
+    for bv in views:
+        plugin.render_hilbert_map(bv, "value")
+    assert len(plugin._LAST) == plugin.MAX_REMEMBERED
+    assert plugin.last_image(views[0]) is None and plugin.last_image(views[-1]) is not None
+
+    class NoSession:
+        @property
+        def file(self):
+            raise RuntimeError("closed")
+
+    assert plugin._view_key(NoSession())[0] == "object"
+
+
+def test_byte_pair_map(plugin, bn):
+    bv = _view(bn, raw=b"abababab")
+    job = plugin.render_digraph_map(bv)
+    assert job.outcome == "done"
+    kind, title, html_text, text = bv.reports[0]
+    assert (kind, title) == ("html", "Byte Atlas: byte-pair map - sample.exe")
+    image = png_reader.read_png(_pngs_from_html(html_text)[0])
+    assert image.pixel(ord("b"), ord("a")) == (255, 255, 255)
+    assert "Byte pairs counted" in text and "7" in text
+    assert "Most frequent pair  0x61 0x62 ('ab'), 4 occurrences" in text
+    assert "0x62 0x61 ('ba')  3" in text
+    assert ">0x20<" in html_text and ">0xE0<" in html_text  # axis labels every 0x20
+    assert plugin._selection_digraph(bv, 0x400000, 16).outcome == "done"
+
+
+# -- locate and go to pixel ----------------------------------------------------------------------
+
+
+def test_locate_current_address_marks_its_pixel(plugin, bn):
+    _set(bn, "byteatlas.hilbertOrder", 5)
+    _set(bn, "byteatlas.source", "view")
+    bv = _view(bn, size=1024)
+    plugin.render_hilbert_map(bv, "class")
+    job = plugin.locate_address(bv, 0x400000 + 300)
+    assert job.outcome == "done"
+    text = bv.reports[-1][3]
+    x, y = hilbert.d2xy(32, 300)
+    assert f"Marked address    0x40012c at pixel ({x}, {y}), yellow crosshair" in text
+    assert bv.reports[-1][1].startswith("Byte Atlas: byte class map")  # the mode of the last map
+    image = png_reader.read_png(plugin.last_image(bv).png)
+    assert (255, 255, 0) in {image.pixel(px, py) for px in range(32) for py in range(32)}
+
+
+def test_locate_an_address_outside_the_source(plugin, bn):
+    _set(bn, "byteatlas.hilbertOrder", 3)
+    bv = bn.BinaryView(segments=[(0x400000, b"q" * 64, 9999)], raw=b"r" * 64)  # no segment maps the file
+    plugin.locate_address(bv, 0x400010)
+    assert "Address 0x400010 is not part of file" in bv.reports[0][3]
+    assert any("is not part of" in text for text in _messages(bn))
+    assert bv.reports[0][1].startswith("Byte Atlas: entropy map")
+
+
+def test_go_to_pixel(plugin, bn):
+    _set(bn, "byteatlas.hilbertOrder", 4)
+    _set(bn, "byteatlas.source", "view")
+    bv = _view(bn, size=200)
+    assert plugin._pixel_is_valid(bv) is False
+    assert plugin.go_to_pixel(bv) is None
+    assert "Render a Hilbert map of this view first" in _messages(bn)[-1]
+    plugin.render_hilbert_map(bv, "value")
+    assert plugin._pixel_is_valid(bv) is True
+    x, y = hilbert.d2xy(16, 37)
+    bn.queue_response("text_line", f"{x}, {y}")
+    assert plugin.go_to_pixel(bv) == 0x400000 + 37
+    assert "starting at address 0x400025" in _messages(bn)[-1]  # headless: no navigation possible
+    assert bv.file.navigations == [("", 0x400025)]
+    bv.file.navigate_result = True
+    bn.queue_response("text_line", f"({x} {y})".encode())
+    count = len(bn.MESSAGES)
+    assert plugin.go_to_pixel(bv) == 0x400025 and len(bn.MESSAGES) == count
+    assert any("navigated to 0x400025" in text for _, text, _ in bn.LOG)
+
+
+def test_go_to_pixel_rejects_bad_input(plugin, bn):
+    _set(bn, "byteatlas.hilbertOrder", 4)
+    bv = bn.BinaryView(segments=[(0x400000, b"q" * 64, 9999)], raw=bytes(200))  # no segment maps the file
+    plugin.render_hilbert_map(bv, "value")
+    bn.queue_response("text_line", "nonsense")
+    assert plugin.go_to_pixel(bv) is None
+    assert "is not a pixel" in _messages(bn)[-1]
+    bn.queue_response("text_line", "99, 1")
+    assert plugin.go_to_pixel(bv) is None and "outside the map" in _messages(bn)[-1]
+    bn.queue_response("text_line", "15, 0")  # the last pixel of the curve: past the 200 bytes
+    assert plugin.go_to_pixel(bv) is None and "past the end of the data" in _messages(bn)[-1]
+    bn.queue_response("text_line", "0, 0")  # the raw file is not mapped by any segment here
+    assert plugin.go_to_pixel(bv) is None and "which no segment maps to an address" in _messages(bn)[-1]
+    count = len(bn.MESSAGES)
+    bn.queue_response("text_line", None)
+    assert plugin.go_to_pixel(bv) is None
+    bn.queue_response("text_line", "  ")
+    assert plugin.go_to_pixel(bv) is None
+    bn.queue_response("text_line", RuntimeError("no dialog"))
+    assert plugin.go_to_pixel(bv) is None
+    assert len(bn.MESSAGES) == count
+    plugin.render_digraph_map(bv)  # the last image is no longer a Hilbert map
+    assert plugin._pixel_is_valid(bv) is False
+
+
+# -- high-entropy regions ---------------------------------------------------------
+
+
+def _packed_view(bn, overlay=b""):
+    rng = seeded(3)
+    first = bytes(4096) + random_bytes(rng, 8192)
+    second = b"text " * 400
+    raw = bytes(0x200) + first + second + overlay
+    return bn.BinaryView(segments=[(0x401000, first, 0x200), (0x500000, second, 0x200 + len(first))],
+                         filename="packed.exe", raw=raw)
+
+
+def test_region_report(plugin, bn):
+    _set(bn, "byteatlas.source", "view")
+    bv = _packed_view(bn)
+    job = plugin.show_high_entropy_regions(bv)
+    assert job.outcome == "done"
+    kind, title, markdown, text = bv.reports[0]
+    assert (kind, title) == ("markdown", "Byte Atlas: high-entropy regions - packed.exe")
+    assert "| [0x402000](binaryninja://?expr=0x402000) | 0x404000 | 8,192 | segment 0x401000 | r\\-\\- | no |" in markdown
+    assert 'mapped segments of "packed.exe"' in markdown
+    assert "Bytes scanned" in text and "14,288 bytes" in text
+    assert "End (exclusive)" in markdown and "Ranges are half-open" in markdown
+    assert "likely encrypted or random" in markdown
+    assert "## Entropy profile" in markdown and "![Entropy against offset](data:image/png;base64," in markdown
+    assert "| 0% from the left | 0x0 | 0x401000 |" in markdown
+    assert "| 12.5% from the left | 0x6fa | 0x4016fa |" in markdown
+    # the right edge is the last byte (offset 14,287 in the second segment), for both columns
+    assert r"| 100% from the left \(last byte\) | 0x37cf | 0x5007cf |" in markdown
+    assert "512 bytes of the file are outside every segment" in markdown
+
+
+def test_region_report_of_the_file_includes_overlays(plugin, bn):
+    bv = _packed_view(bn, overlay=random_bytes(seeded(9), 4096))
+    plugin.show_high_entropy_regions(bv)
+    markdown, text = bv.reports[0][2:]
+    assert 'file "packed.exe"' in text
+    assert "| [0x402000](binaryninja://?expr=0x402000) |" in markdown
+    assert "file 0x39d0" in text and "not mapped (overlay" in text
+    assert "1 region is in file bytes that no segment maps" in text
+
+
+def test_region_report_without_regions(plugin, bn):
+    bv = bn.BinaryView(b"plain text " * 500, 0x1000, raw=b"plain text " * 500)
+    plugin.show_high_entropy_regions(bv)
+    assert "No block reached the threshold." in bv.reports[0][3]
+
+
+def test_annotate_and_clear_commands(plugin, bn):
+    bv = _packed_view(bn)
+    assert plugin._clear_is_valid(bv) is False
+    job = plugin.annotate_high_entropy_regions(bv)
+    assert job.outcome == "done"
+    assert bv.get_comment_at(0x402000).startswith("Byte Atlas: high-entropy region [0x402000, 0x404000)")
+    assert [tag.type.name for tag in bv.tags[0x402000]] == ["High Entropy"]
+    summary = _messages(bn)[-1]
+    assert summary.startswith('Found 1 high-entropy region in file "packed.exe".')
+    assert "Comments: 1 added, 0 updated, 0 stale removed; 1 tagged \"High Entropy\"." in summary
+    assert "Edit > Undo reverts this." in summary
+    assert plugin._clear_is_valid(bv) is True
+    assert plugin.clear_region_annotations(bv) == 1
+    assert bv.comments == {} and bv.tags == {} and plugin._clear_is_valid(bv) is False
+    assert _messages(bn)[-1] == "Removed Byte Atlas annotations from 1 address. Edit > Undo restores them."
+
+
+def test_annotate_again_with_other_settings_replaces_stale_annotations(plugin, bn):
+    rng = seeded(21)
+    data = random_bytes(rng, 2048) + bytes(4096) + bytes(range(1, 65)) * 32 + bytes(4096)
+    bv = bn.BinaryView(data, 0x1000, raw=data)
+    _set(bn, "byteatlas.regionThreshold", 5.0)
+    plugin.annotate_high_entropy_regions(bv)
+    assert sorted(bv.comments) == [0x1000, 0x1000 + 6144]
+    _set(bn, "byteatlas.regionThreshold", 7.2)
+    plugin.annotate_high_entropy_regions(bv)
+    assert sorted(bv.comments) == [0x1000]
+    assert "Comments: 0 added, 0 updated, 1 stale removed" in _messages(bn)[-1]
+    _set(bn, "byteatlas.annotateTags", False)
+    plugin.annotate_high_entropy_regions(bv)
+    assert "tagged" not in _messages(bn)[-1] and bv.tags == {}
+
+
+def test_annotate_reports_limits_unmapped_regions_and_unscanned_bytes(plugin, bn):
+    _set(bn, "byteatlas.regionLimit", 1)
+    rng = seeded(4)
+    data = b"".join(random_bytes(rng, 1024) + bytes(1024) for _ in range(3))
+    bv = bn.BinaryView(data, 0x1000, raw=data + random_bytes(rng, 2048))
+    plugin.annotate_high_entropy_regions(bv)
+    assert len(bv.comments) == 1
+    assert "More regions exist than byteatlas.regionLimit (1) allows." in _messages(bn)[-1]
+    _set(bn, "byteatlas.regionLimit", 10)
+    plugin.annotate_high_entropy_regions(bv)
+    assert "1 region is in file bytes no segment maps and could not be annotated" in _messages(bn)[-1]
+    _set(bn, "byteatlas.source", "view")
+    plugin.annotate_high_entropy_regions(bv)
+    assert "2,048 file bytes outside every segment were not scanned." in _messages(bn)[-1]
+
+
+def test_annotate_mentions_tag_errors(plugin, bn, monkeypatch):
+    bv = _packed_view(bn)
+    monkeypatch.setattr(bv, "create_tag_type", lambda name, icon: (_ for _ in ()).throw(RuntimeError("no")))
+    plugin.annotate_high_entropy_regions(bv)
+    assert "Some tags could not be added" in _messages(bn)[-1]
+
+
+def test_clear_failure_is_shown(plugin, bn, monkeypatch):
+    def broken(bv):
+        raise RuntimeError("database locked")
+
+    monkeypatch.setattr(adapter, "clear_annotations", broken)
+    assert plugin.clear_region_annotations(bn.BinaryView(b"x")) == 0
+    assert any(level == "error" and "database locked" in text for level, text, _ in bn.LOG)
+    assert bn.MESSAGES[-1][2] == bn.MessageBoxIcon.ErrorIcon
+
+
+# -- background jobs --------------------------------------------------------------
+
+
+def test_jobs_can_be_cancelled(plugin, bn):
+    _set(bn, "byteatlas.hilbertOrder", 9)
+    bn.BackgroundTaskThread.auto_cancel_after = 1
+    bv = _view(bn, raw=random_bytes(seeded(5), 600000))
+    job = plugin.render_hilbert_map(bv, "entropy")
+    assert job.outcome == "cancelled" and job.cancelled and not bv.reports
+    assert any("cancelled" in text for _, text, _ in bn.LOG)
+    assert bn.MESSAGES == []  # the user asked for it: no message box
+
+
+def test_core_errors_are_shown(plugin, bn, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise InputError("bad input")
+
+    monkeypatch.setattr(renderer, "hilbert_map_source", refuse)
+    job = plugin.render_hilbert_map(_view(bn, raw=b"abc"), "entropy")
+    assert (job.outcome, job.error) == ("failed", "bad input")
+    assert any(level == "error" and "failed: bad input" in text for level, text, _ in bn.LOG)
+    assert bn.MESSAGES == [("Byte Atlas", "entropy map failed: bad input", bn.MessageBoxIcon.ErrorIcon)]
+
+
+def test_unexpected_errors_are_logged_with_a_traceback(plugin, bn, monkeypatch):
+    def crash(*args, **kwargs):
+        raise ZeroDivisionError("boom")
+
+    monkeypatch.setattr(renderer, "digraph_map_source", crash)
+    job = plugin.render_digraph_map(_view(bn, raw=b"abc"))
+    assert job.outcome == "failed" and job.error == "ZeroDivisionError: boom"
+    assert any(level == "error" and "Traceback" in text for level, text, _ in bn.LOG)
+    assert "failed unexpectedly: ZeroDivisionError: boom (details in the log)" in _messages(bn)[-1]
+
+
+def test_progress_text_without_a_total_and_never_backwards(plugin, bn):
+    job = plugin._Job("demo", lambda progress: "done" if progress(5, 0) else "stopped")
+    job.start()
+    assert job.outcome == "done" and job.progress_history == []
+
+    def phases(progress):
+        progress(50, 100)
+        progress(10, 100)  # a phase that restarts must not move the bar back
+        progress(100, 100)
+        return None
+
+    job = plugin._Job("demo", phases)
+    job.start()
+    assert job.outcome == "done"
+    assert job.progress_history == ["Byte Atlas: demo (50%)", "Byte Atlas: demo (100%)"]
+
+
+def test_region_progress_rises_steadily(plugin, bn):
+    bv = _packed_view(bn)
+    job = plugin.show_high_entropy_regions(bv)
+    percents = [int(re.search(r"\((\d+)%\)", line).group(1)) for line in job.progress_history]
+    assert percents and percents == sorted(percents) and percents[-1] == 100
+
+
+# -- commands -------------------------------------------------------------------------
+
+
+def test_command_table(plugin):
+    names = [name for _, name, _, _, _ in plugin.COMMANDS]
+    assert len(names) == len(set(names)) == 14
+    assert all(name.startswith("Byte Atlas\\") for name in names)
+    assert {kind for kind, *_ in plugin.COMMANDS} == {"view", "range", "address"}
+    assert all(description and description[0].isupper() for _, _, description, _, _ in plugin.COMMANDS)
+    whole_view = [description for kind, name, description, _, _ in plugin.COMMANDS
+                  if kind == "view" and ("Hilbert Map\\" in name and "Pixel" not in name or "Byte-Pair" in name)]
+    assert len(whole_view) == 4 and all("byteatlas.source" in description for description in whole_view)
+    assert not any("of the file" in description for _, _, description, _, _ in plugin.COMMANDS)
+
+
+def test_validity_checks(plugin, bn):
+    bv = _view(bn)
+    assert plugin._view_is_valid(bv) and not plugin._view_is_valid(None) and not plugin._view_is_valid(bn.BinaryView())
+    assert plugin._range_is_valid(bv, 0x400000, 1)
+    assert not plugin._range_is_valid(bv, 0x400000, 0)
+    assert not plugin._range_is_valid(bv, -1, 4)
+    assert not plugin._range_is_valid(None, 0, 4)
+    assert not plugin._range_is_valid(bv, "start", 4)
+    assert not plugin._clear_is_valid(None)
+    assert plugin._address_is_valid(bv, 0x400000)
+    assert not plugin._address_is_valid(None, 0) and not plugin._address_is_valid(bv, "x")
+    assert not plugin._address_is_valid(bv, -1)
+    assert not plugin._pixel_is_valid(None) and not plugin._saved_is_valid(None)
+
+
+def test_every_command_runs_end_to_end(plugin, bn, tmp_path):
+    _set(bn, "byteatlas.hilbertOrder", 4)
+    for kind, name, _, action, is_valid in plugin.COMMANDS:
+        bv = _packed_view(bn)
+        if name.endswith("Clear Annotations"):
+            plugin.annotate_high_entropy_regions(bv)
+            assert is_valid(bv)
+            assert action(bv) == 1
+            continue
+        if name.endswith("Go to Pixel..."):
+            plugin.render_hilbert_map(bv, "entropy")
+            assert is_valid(bv)
+            bn.queue_response("text_line", "0, 0")
+            action(bv)
+            continue
+        if name.endswith("Save Last Image As..."):
+            plugin.render_hilbert_map(bv, "entropy")
+            assert is_valid(bv)
+            bn.queue_response("save_filename", str(tmp_path / "last.png"))
+            assert action(bv) == str(tmp_path / "last.png")
+            continue
+        if kind == "view":
+            result = action(bv)
+        elif kind == "address":
+            result = action(bv, 0x402000)
+        else:
+            result = action(bv, 0x401000, 0x2000)
+        assert result.outcome == "done", name
+        if "Annotate" in name:
+            assert bv.comments
+        else:
+            assert len(bv.reports) == 1, name
+
+
+def test_register_is_idempotent(plugin, bn):
+    assert plugin.register() is True
+    registered = [(command.kind, command.name) for command in bn.PluginCommand.registered]
+    assert registered == [(kind, name) for kind, name, _, _, _ in plugin.COMMANDS]
+    assert plugin.register() is False
+    assert len(bn.PluginCommand.registered) == len(plugin.COMMANDS)
+
+
+def test_rejected_settings_are_logged(plugin, bn, monkeypatch):
+    monkeypatch.setattr(bn.Settings, "register_setting", lambda self, key, properties: False)
+    plugin._register_settings()
+    warnings = [text for level, text, _ in bn.LOG if level == "warn"]
+    assert len(warnings) == len(plugin.SETTINGS)

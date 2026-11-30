@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "Byte Atlas",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Hilbert curve and entropy binary visualization",
+  "longdescription": "Byte Atlas draws the bytes of a file, of a view's mapped segments or of a selection as a Hilbert-curve image (nearby bytes stay nearby) coloured by entropy, byte class or byte value, and finds high-entropy (packed, compressed or encrypted) regions.\n\nCommands (Plugins > Byte Atlas, also in the command palette):\n\n- Hilbert Map > Entropy / Byte Class / Byte Value: a map of the source chosen by the byteatlas.source setting (the raw file by default, or the mapped segments), with sections and segments outlined. Hover over a tile of the map to see which bytes it shows and click it to go there.\n- Hilbert Map > Locate Current Address: the same map with a crosshair on the cursor address.\n- Hilbert Map > Go to Pixel...: navigate to the address shown by one pixel of the last map.\n- Byte-Pair Map: how often each byte follows each other byte, with the most frequent pairs.\n- High-Entropy Regions > Show Report: regions with their sections, permissions, a chi-square hint (encrypted or compressed) and an entropy profile; file overlays are included.\n- High-Entropy Regions > Annotate / Clear Annotations: comment and tag the regions as one undoable action, replacing earlier results.\n- Selection > ...: the maps for the selected range.\n- Save Last Image As...: save the last image as a PNG file.\n\nKey settings (Settings > Byte Atlas): byteatlas.source, byteatlas.hilbertOrder (image size), byteatlas.maxBytes (larger sources are sampled across their whole length), byteatlas.regionThreshold and byteatlas.regionBlockSize. Pure Python; the analysis code uses only the standard library.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}
