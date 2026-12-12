@@ -18,10 +18,22 @@ from .hilbert import d2xy, xy2d
 from .renderer import Layout
 from .validation import as_int
 
-__all__ = ["MAX_TILES_PER_SIDE", "Tile", "pixel_range", "pixel_of_offset", "tiles_per_side", "tiles", "parse_pixel"]
+__all__ = [
+    "MAX_TILES_PER_SIDE",
+    "MAX_PIXEL_TEXT",
+    "Tile",
+    "pixel_range",
+    "pixel_of_offset",
+    "tiles_per_side",
+    "tiles",
+    "parse_pixel",
+]
 
 #: Reports cut maps into at most this many tiles per side (16 x 16 = 256 tiles).
 MAX_TILES_PER_SIDE = 16
+#: Longest pixel text (after stripping) that is matched at all; longer text cannot be
+#: a pixel, and refusing it keeps the regular expression from backtracking over it.
+MAX_PIXEL_TEXT = 64
 
 _PIXEL = re.compile(r"^\s*\(?\s*(\d{1,6})\s*[,;\s]\s*(\d{1,6})\s*\)?\s*$")
 
@@ -91,9 +103,12 @@ def parse_pixel(text: object, side: int) -> Tuple[int, int]:
         text = text.decode("utf-8", "replace")
     if not isinstance(text, str):
         raise InputError("enter the pixel as two numbers, for example 120, 64")
-    match = _PIXEL.match(text)
+    stripped = text.strip()
+    if len(stripped) > MAX_PIXEL_TEXT:
+        raise InputError("enter the pixel as two numbers, for example 120, 64")
+    match = _PIXEL.match(stripped)
     if not match:
-        raise InputError(f"{text.strip()!r} is not a pixel; enter two numbers such as 120, 64")
+        raise InputError(f"{stripped!r} is not a pixel; enter two numbers such as 120, 64")
     x, y = int(match.group(1)), int(match.group(2))
     limit = as_int(side, "side", 1) - 1
     if x > limit or y > limit:

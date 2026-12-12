@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import random
+import time
+
 import pytest
 
 from byte_atlas.core import sources
@@ -88,6 +91,56 @@ def test_split_by_labels():
     assert sources.split_by_labels(0, 10, [], "whole") == [(0, 10, "whole")]
     with pytest.raises(InputError):
         sources.split_by_labels(10, 5, labels, "x")
+
+
+def _split_by_labels_reference(start, end, labels, fallback):
+    """The original quadratic definition: each piece takes the smallest (start, end, name) label covering it."""
+    if start == end:
+        return []
+    usable = sorted((max(a, start), min(b, end), name) for a, b, name in labels
+                    if isinstance(a, int) and isinstance(b, int) and a < b and a < end and b > start)
+    cuts = sorted({start, end, *(a for a, _, _ in usable), *(b for _, b, _ in usable)})
+    pieces = []
+    for left, right in zip(cuts, cuts[1:]):
+        name = fallback
+        for a, b, label in usable:
+            if a <= left < b:
+                name = label
+                break
+        if pieces and pieces[-1][2] == name and pieces[-1][1] == left:
+            pieces[-1] = (pieces[-1][0], right, name)
+        else:
+            pieces.append((left, right, name))
+    return pieces
+
+
+def test_split_by_labels_matches_the_quadratic_definition():
+    rng = random.Random(46)
+    for _ in range(3000):
+        labels = []
+        for _ in range(rng.randint(0, 12)):
+            a = rng.randint(-20, 120)
+            b = a + rng.randint(-5, 60)
+            labels.append((a, b, rng.choice("abcdef")))
+        if labels and rng.random() < 0.3:
+            labels.append(rng.choice(labels))  # duplicates
+        if labels and rng.random() < 0.3:
+            a, b, _ = rng.choice(labels)
+            labels.append((a + 1, max(a + 2, b - 1), "nested"))
+        low = rng.randint(0, 60)
+        high = low + rng.randint(0, 80)
+        assert sources.split_by_labels(low, high, labels, "fallback") == _split_by_labels_reference(
+            low, high, labels, "fallback")
+
+
+def test_split_by_labels_scales_to_many_labels():
+    # an algorithmic regression guard, not a benchmark: the quadratic scan took far longer
+    labels = [(16 * i, 16 * i + 24, f"s{i}") for i in range(4096)]  # each overlaps the next by 8 bytes
+    started = time.perf_counter()
+    pieces = sources.split_by_labels(0, 16 * 4096 + 8, labels, "segment")
+    assert time.perf_counter() - started < 2.0
+    # where two labels overlap, the one that starts first names the piece
+    assert pieces == [(16 * i + 8 if i else 0, 16 * i + 24, f"s{i}") for i in range(4096)]
 
 
 class _Device:

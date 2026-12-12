@@ -7,20 +7,25 @@ all algorithms live in ``core`` and are tested without it.
 from __future__ import annotations
 
 import bisect
+import json
 import os
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import binaryninja
 
 from .core import annotations
-from .core.regions import MAX_ADDRESS, Region, RegionScan, combine_scans, scan_source
+from .core.errors import InputError
+from .core.regions import MAX_ADDRESS, MAX_LIMIT, Region, RegionScan, combine_scans, scan_source
 from .core.report import RegionRow
 from .core.sources import MAX_SPANS, Piece, SourceMap, SpanReader, build_source_map, format_range, split_by_labels
-from .core.validation import ProgressCallback, subrange
+from .core.validation import ProgressCallback, as_int, subrange, tick
 
 __all__ = [
     "LOGGER",
+    "STATE_KEY",
+    "STATE_FORMAT",
+    "STATE_VERSION",
     "ANNOTATION_KEY",
     "TAG_TYPE",
     "TAG_ICON",
@@ -45,6 +50,7 @@ __all__ = [
     "unmapped_file_bytes",
     "scan_regions",
     "annotated_addresses",
+    "has_annotations",
     "annotate_regions",
     "clear_annotations",
     "show_html",
@@ -56,7 +62,13 @@ MAX_PARENT_DEPTH = 16
 MAX_SEGMENTS = 1 << 16
 MAX_SECTIONS = 1 << 12
 MAX_TRACKED_ADDRESSES = 1 << 20
-#: Metadata key listing the addresses that carry a Byte Atlas comment line.
+#: Metadata key of the per-view state: versioned JSON listing the addresses that carry a Byte Atlas
+#: comment line, ``{"format": STATE_FORMAT, "version": STATE_VERSION, "annotated": [address, ...]}``.
+STATE_KEY = "byte_atlas.state"
+STATE_FORMAT = "byte-atlas-state"
+STATE_VERSION = 1
+#: Metadata key of Byte Atlas 1.0.0, a bare list of addresses; still read (and removed on the next
+#: write) so annotations made by that version can be cleared or replaced.
 ANNOTATION_KEY = "byte_atlas.annotated_addresses"
 #: Tag type used for the data tags added at region starts (listed in the Tags sidebar).
 TAG_TYPE = "High Entropy"
@@ -195,12 +207,19 @@ def _perms(segment: Any) -> str:
         return ""
 
 
-def _segments(bv: Any) -> List[_Segment]:
-    """Valid segments of ``bv`` in address order (unreadable attributes skip the segment)."""
+def _segments(bv: Any, notes: Optional[List[str]] = None) -> List[_Segment]:
+    """Valid segments of ``bv`` in address order (unreadable attributes skip the segment).
+
+    Only the first :data:`MAX_SEGMENTS` are used; ``notes`` gets a line when more exist.
+    """
     try:
-        listed = list(bv.segments)[:MAX_SEGMENTS]
+        listed = list(bv.segments)
     except Exception:
         listed = []
+    if len(listed) > MAX_SEGMENTS:
+        if notes is not None:
+            notes.append(f"The view has {len(listed):,} segments; only the first {MAX_SEGMENTS:,} are used.")
+        listed = listed[:MAX_SEGMENTS]
     found: List[_Segment] = []
     for segment in listed:
         try:
@@ -219,11 +238,20 @@ def _segments(bv: Any) -> List[_Segment]:
     return found
 
 
-def _sections(bv: Any) -> List[Tuple[int, int, str]]:
+def _sections(bv: Any, notes: Optional[List[str]] = None) -> List[Tuple[int, int, str]]:
+    """``(start, end, name)`` of the sections of ``bv``.
+
+    Only the first :data:`MAX_SECTIONS` are used; ``notes`` gets a line when more exist.
+    """
     try:
-        listed = list(bv.sections.values())[:MAX_SECTIONS]
+        listed = list(bv.sections.values())
     except Exception:
         return []
+    if len(listed) > MAX_SECTIONS:
+        if notes is not None:
+            notes.append(f"The view has {len(listed):,} sections; only the first {MAX_SECTIONS:,} name the pieces "
+                         "of the map.")
+        listed = listed[:MAX_SECTIONS]
     found = []
     for section in listed:
         try:
@@ -255,16 +283,32 @@ def segment_ranges(bv: Any) -> List[Tuple[int, int]]:
 _ViewPiece = Tuple[int, int, str, str, bool]
 
 
-def _labelled(start: int, end: int, sections: Sequence[Tuple[int, int, str]], fallback: str) -> List[Tuple[int, int, str]]:
-    return split_by_labels(start, end, sections, fallback)
+class _SectionIndex:
+    """Sections sorted by start, so the ones overlapping a range are found without scanning them all."""
+
+    def __init__(self, sections: Sequence[Tuple[int, int, str]]) -> None:
+        self._sections = sorted(sections)
+        self._starts = [start for start, _, _ in self._sections]
+        self._longest = max((end - start for start, end, _ in self._sections), default=0)
+
+    def overlapping(self, start: int, end: int) -> List[Tuple[int, int, str]]:
+        """Sections with ``section_start < end`` and ``section_end > start``, in start order."""
+        # a section that ends after ``start`` starts after ``start - longest``
+        first = bisect.bisect_right(self._starts, start - self._longest)
+        stop = bisect.bisect_left(self._starts, end)
+        return [section for section in self._sections[first:stop] if section[1] > start]
 
 
-def _view_pieces(bv: Any, label_sections: bool = True) -> List[_ViewPiece]:
+def _labelled(start: int, end: int, sections: _SectionIndex, fallback: str) -> List[Tuple[int, int, str]]:
+    return split_by_labels(start, end, sections.overlapping(start, end), fallback)
+
+
+def _view_pieces(bv: Any, label_sections: bool = True, notes: Optional[List[str]] = None) -> List[_ViewPiece]:
     """Every byte of the view's segments, once, cut at section boundaries; zero-fill tails flagged."""
-    sections = _sections(bv) if label_sections else []
+    sections = _SectionIndex(_sections(bv, notes) if label_sections else [])
     pieces: List[_ViewPiece] = []
     covered = 0
-    segments = _segments(bv)
+    segments = _segments(bv, notes)
     if not segments and has_data(bv):
         start, end = int(bv.start), int(bv.end)
         return [(a, b, name, "", False) for a, b, name in _labelled(start, end, sections, "view")]
@@ -297,13 +341,58 @@ def _map_pieces(pieces: Sequence[_ViewPiece], include_unbacked: bool) -> Tuple[L
 
 def _unbacked_note(skipped: int) -> str:
     return (f"{skipped:,} bytes of zero-fill memory (such as .bss) have no file bytes behind them and were left "
-            "out (setting byteatlas.includeUnbacked).")
+            "out (setting byte_atlas.includeUnbacked).")
 
 
-def _build(pieces: List[Piece], fallback: Any) -> SourceMap:
-    """Build the source map; with too many sections, retry with segment-level pieces from ``fallback()``."""
+def _continues(left: Piece, right: Piece) -> bool:
+    """Whether ``right`` continues ``left`` both where it is read and at its address (or neither is mapped)."""
+    read_at, length, address, _, _, unbacked = left
+    if right[5] != unbacked or read_at + length != right[0]:
+        return False
+    if address is None or right[2] is None:
+        return address is None and right[2] is None
+    return address + length == right[2]
+
+
+def _merge_contiguous(pieces: Sequence[Piece]) -> List[Piece]:
+    """Join runs of pieces that continue each other; a joined piece is named ``"<first> (+N more)"``.
+
+    Reading and addresses stay linear inside a joined piece, so the source
+    map is as exact as before; only names (and mixed permissions) are lost.
+    """
+    runs: List[List[Piece]] = []
+    for piece in pieces:
+        if runs and _continues(runs[-1][-1], piece):
+            runs[-1].append(piece)
+        else:
+            runs.append([piece])
+    merged: List[Piece] = []
+    for run in runs:
+        first = run[0]
+        if len(run) == 1:
+            merged.append(first)
+            continue
+        perms = first[4] if all(piece[4] == first[4] for piece in run) else ""
+        merged.append((first[0], sum(piece[1] for piece in run), first[2], f"{first[3]} (+{len(run) - 1} more)", perms,
+                       first[5]))
+    return merged
+
+
+def _build(pieces: List[Piece], fallback: Callable[[], List[Piece]], segment_count: Callable[[], int]) -> SourceMap:
+    """Build the source map of ``pieces`` within :data:`MAX_SPANS` spans.
+
+    With too many pieces (sections), retry with the segment-level pieces from
+    ``fallback()``; when those are still too many, join runs of contiguous
+    pieces.  Only a view that does not fit even then is refused, with an
+    error naming its segment count.
+    """
     if len(pieces) > MAX_SPANS:
         pieces = fallback()
+    if len(pieces) > MAX_SPANS:
+        pieces = _merge_contiguous(pieces)
+    if len(pieces) > MAX_SPANS:
+        raise InputError(f"the view has {segment_count():,} segments, which make {len(pieces):,} separate pieces "
+                         f"even after joining contiguous ones; a map can show at most {MAX_SPANS:,}")
     return build_source_map(pieces)
 
 
@@ -316,13 +405,14 @@ def file_source(bv: Any) -> Source:
     except Exception:
         raw_start, size = 0, 0
     label = f'file "{view_name(bv)}"'
+    notes: List[str] = []
 
-    def pieces_for(label_sections: bool) -> List[Piece]:
+    def pieces_for(label_sections: bool, limit_notes: Optional[List[str]] = None) -> List[Piece]:
         if raw is bv:
             return [(raw_start, size, raw_start, "file", "", False)] if size else []
-        sections = _sections(bv) if label_sections else []
+        sections = _SectionIndex(_sections(bv, limit_notes) if label_sections else [])
         mapped = []
-        for segment in _segments(bv):
+        for segment in _segments(bv, limit_notes):
             length = min(segment.data_length, max(0, size - segment.data_offset))
             if length > 0:
                 mapped.append((segment.data_offset, segment.data_offset + length, segment))
@@ -346,8 +436,8 @@ def file_source(bv: Any) -> Source:
             out.append((raw_start + position, size - position, None, name, "", False))
         return out
 
-    source_map = _build(pieces_for(True), lambda: pieces_for(False))
-    return Source(SOURCE_FILE, label, source_map, SpanReader(source_map, _reader_of(raw)))
+    source_map = _build(pieces_for(True, notes), lambda: pieces_for(False), lambda: len(_segments(bv)))
+    return Source(SOURCE_FILE, label, source_map, SpanReader(source_map, _reader_of(raw)), notes)
 
 
 def _reader_of(view: Any) -> Any:
@@ -363,9 +453,12 @@ def _reader_of(view: Any) -> Any:
 
 def view_source(bv: Any, *, include_unbacked: bool = False) -> Source:
     """The mapped segments of ``bv`` in address order, joined (gaps between segments are skipped)."""
-    pieces, skipped = _map_pieces(_view_pieces(bv), include_unbacked)
-    source_map = _build(pieces, lambda: _map_pieces(_view_pieces(bv, False), include_unbacked)[0])
-    notes = [_unbacked_note(skipped)] if skipped else []
+    notes: List[str] = []
+    pieces, skipped = _map_pieces(_view_pieces(bv, notes=notes), include_unbacked)
+    source_map = _build(pieces, lambda: _map_pieces(_view_pieces(bv, False), include_unbacked)[0],
+                        lambda: len(_segments(bv)))
+    if skipped:
+        notes.append(_unbacked_note(skipped))
     gaps = sum(1 for left, right in zip(source_map.spans, source_map.spans[1:])
                if left.address is not None and right.address is not None and left.address + left.length != right.address)
     if gaps:
@@ -379,14 +472,20 @@ def selection_source(bv: Any, start: int, length: int, *, include_unbacked: bool
     """The selection ``[start, start + length)`` of ``bv``; bytes outside every segment are skipped."""
     begin = max(0, int(start))
     end = min(begin + max(0, int(length)), MAX_ADDRESS + 1)
-    clipped: List[_ViewPiece] = []
-    for low, high, name, perms, unbacked in _view_pieces(bv):
-        a, b = max(low, begin), min(high, end)
-        if a < b:
-            clipped.append((a, b, name, perms, unbacked))
+
+    def clip(view_pieces: List[_ViewPiece]) -> List[_ViewPiece]:
+        kept: List[_ViewPiece] = []
+        for low, high, name, perms, unbacked in view_pieces:
+            a, b = max(low, begin), min(high, end)
+            if a < b:
+                kept.append((a, b, name, perms, unbacked))
+        return kept
+
+    notes: List[str] = []
+    clipped = clip(_view_pieces(bv, notes=notes))
     pieces, skipped = _map_pieces(clipped, include_unbacked)
-    source_map = build_source_map(pieces)
-    notes = []
+    source_map = _build(pieces, lambda: _map_pieces(clip(_view_pieces(bv, False)), include_unbacked)[0],
+                        lambda: len(_segments(bv)))
     covered = sum(b - a for a, b, _, _, _ in clipped)
     outside = (end - begin) - covered
     if outside > 0:
@@ -450,29 +549,37 @@ def scan_regions(
     The scan's regions are in source offsets; the rows add addresses
     (``None`` for unmapped file bytes), section, permissions and whether code
     overlaps them.
+
+    Spans are scanned in source order, so only the first ``limit`` regions
+    can be kept: each span is scanned (and refined) for at most the regions
+    still missing, and once ``limit`` regions are found the remaining spans
+    are only scanned for the profile and to tell whether more regions exist.
     """
+    cap = as_int(limit, "limit", 1, MAX_LIMIT)
     scans: List[RegionScan] = []
     total = max(source.length, 1)
+    found = 0
     for span in source.source_map.spans:
         if span.unbacked:
             continue  # zero-fill memory cannot be high-entropy
-        scans.append(
-            scan_source(
-                source.reader,
-                span.length,
-                offset=span.offset,
-                base=span.offset,
-                block=block,
-                threshold=threshold,
-                limit=limit,
-                relative=relative,
-                refine=refine,
-                merge_gap=merge_gap,
-                profile=profile,
-                progress=subrange(progress, span.offset, span.end, total),
-            )
+        remaining = cap - found
+        piece = scan_source(
+            source.reader,
+            span.length,
+            offset=span.offset,
+            base=span.offset,
+            block=block,
+            threshold=threshold,
+            limit=max(remaining, 1),
+            relative=relative,
+            refine=refine and remaining > 0,
+            merge_gap=merge_gap,
+            profile=profile,
+            progress=subrange(progress, span.offset, span.end, total),
         )
-    scan = combine_scans(scans, limit)
+        found += len(piece.regions)
+        scans.append(piece)
+    scan = combine_scans(scans, cap)
     code = _code_checker(bv)
     rows: List[RegionRow] = []
     for region in scan.regions:
@@ -492,21 +599,105 @@ def scan_regions(
     return scan, rows
 
 
-def annotated_addresses(bv: Any) -> List[int]:
-    """Addresses recorded as carrying a Byte Atlas comment line (malformed metadata is ignored)."""
+def _parse_state(raw: Any) -> Tuple[Any, int]:
+    """``(annotated list, format version)`` of a stored state.
+
+    Missing, corrupt or foreign data gives ``([], 0)``; a state from a newer
+    format version gives ``([], version)`` (its layout is unknown here).
+    """
+    if not isinstance(raw, str):
+        return [], 0
     try:
-        value = bv.query_metadata(ANNOTATION_KEY)
-    except Exception:  # KeyError when absent
-        return []
+        state = json.loads(raw)
+    except (ValueError, RecursionError):
+        return [], 0
+    if not isinstance(state, dict) or state.get("format") != STATE_FORMAT:
+        return [], 0
+    version = state.get("version")
+    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        return [], 0
+    if version > STATE_VERSION:
+        return [], version
+    annotated = state.get("annotated")
+    return (annotated if isinstance(annotated, list) else []), version
+
+
+def _stored_state(bv: Any) -> Tuple[List[int], int]:
+    """Tracked addresses and the format version of the state (0: none, corrupt, or the 1.0.0 list).
+
+    The state under :data:`STATE_KEY` is read first; a view annotated by Byte
+    Atlas 1.0.0 has only the bare list under :data:`ANNOTATION_KEY`.
+    """
+    try:
+        value, version = _parse_state(bv.query_metadata(STATE_KEY))
+    except KeyError:  # no state: fall back to the 1.0.0 list
+        version = 0
+        try:
+            value = bv.query_metadata(ANNOTATION_KEY)
+        except Exception:  # KeyError when absent
+            return [], 0
+    except Exception:
+        return [], 0
     if not isinstance(value, (list, tuple)):
-        return []
-    return sorted(
+        return [], version
+    addresses = sorted(
         {
             item
             for item in value[:MAX_TRACKED_ADDRESSES]
             if isinstance(item, int) and not isinstance(item, bool) and 0 <= item <= MAX_ADDRESS
         }
     )
+    return addresses, version
+
+
+def _newer_state_text(version: int) -> str:
+    return (f"the Byte Atlas state of this view has format version {version}, written by a newer version of Byte "
+            "Atlas")
+
+
+def annotated_addresses(bv: Any) -> List[int]:
+    """Addresses recorded as carrying a Byte Atlas comment line (missing or malformed state is ignored).
+
+    A state written by a newer Byte Atlas is ignored with a warning (see
+    :func:`annotate_regions` and :func:`clear_annotations`, which leave it alone).
+    """
+    addresses, version = _stored_state(bv)
+    if version > STATE_VERSION:
+        log_warn(f"{_newer_state_text(version)}; it is ignored")
+        return []
+    return addresses
+
+
+def _addresses_to_change(bv: Any) -> List[int]:
+    """The tracked addresses, before Annotate or Clear Annotations changes the view.
+
+    Raises :class:`InputError` for a state written by a newer Byte Atlas, so
+    that state and the annotations it tracks are never overwritten or lost.
+    """
+    addresses, version = _stored_state(bv)
+    if version > STATE_VERSION:
+        raise InputError(f"{_newer_state_text(version)}; nothing was changed (use that version to change or "
+                         "clear its annotations)")
+    return addresses
+
+
+def has_annotations(bv: Any) -> bool:
+    """Whether ``bv`` stores Byte Atlas annotation state (a cheap check for menu validity)."""
+    for key in (STATE_KEY, ANNOTATION_KEY):
+        try:
+            value = bv.query_metadata(key)
+        except Exception:  # KeyError when absent
+            continue
+        if isinstance(value, (str, list, tuple)) and len(value) > 0:
+            return True
+    return False
+
+
+def _drop_metadata(bv: Any, key: str) -> None:
+    try:
+        bv.remove_metadata(key)
+    except KeyError:  # not stored
+        pass
 
 
 def _our_tags(bv: Any, address: int) -> List[Any]:
@@ -557,7 +748,7 @@ def annotate_regions(bv: Any, entries: Sequence[Tuple[Region, str]], *, tags: bo
     wanted = {}
     for region, hint in entries:
         wanted.setdefault(region.start, annotations.region_comment(region, hint))
-    tracked = set(annotated_addresses(bv))
+    tracked = set(_addresses_to_change(bv))
     if not wanted and not tracked:
         return AnnotateResult(0, 0, 0, 0)
     added = updated = removed = tagged = errors = 0
@@ -591,26 +782,33 @@ def annotate_regions(bv: Any, entries: Sequence[Tuple[Region, str]], *, tags: bo
                     log_warn(f"could not tag {address:#x}: {exc}")
                     errors += 1
         if wanted:
-            bv.store_metadata(ANNOTATION_KEY, sorted(wanted)[:MAX_TRACKED_ADDRESSES])
+            state = {"format": STATE_FORMAT, "version": STATE_VERSION,
+                     "annotated": sorted(wanted)[:MAX_TRACKED_ADDRESSES]}
+            bv.store_metadata(STATE_KEY, json.dumps(state, separators=(",", ":")))
         else:
-            bv.remove_metadata(ANNOTATION_KEY)
+            _drop_metadata(bv, STATE_KEY)
+        _drop_metadata(bv, ANNOTATION_KEY)
     return AnnotateResult(added, updated, removed, tagged, errors)
 
 
-def clear_annotations(bv: Any) -> int:
+def clear_annotations(bv: Any, *, progress: Optional[ProgressCallback] = None) -> int:
     """Remove every Byte Atlas comment line and tag recorded in the metadata; other comment text stays.
 
-    Returns the number of addresses changed.
+    Returns the number of addresses changed.  ``progress`` is polled between
+    addresses; cancelling reverts the whole transaction.  A state written by
+    a newer Byte Atlas raises :class:`InputError` and is left unchanged.
     """
-    addresses = annotated_addresses(bv)
+    addresses = _addresses_to_change(bv)
     if not addresses:
         return 0
     removed = 0
     with bv.undoable_transaction():
-        for address in addresses:
+        for index, address in enumerate(addresses):
             if _strip(bv, address):
                 removed += 1
-        bv.remove_metadata(ANNOTATION_KEY)
+            tick(progress, index + 1, len(addresses))
+        _drop_metadata(bv, STATE_KEY)
+        _drop_metadata(bv, ANNOTATION_KEY)
     return removed
 
 

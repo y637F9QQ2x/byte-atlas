@@ -318,3 +318,140 @@ def test_refinement_leaves_edges_alone_when_it_cannot_help():
     plain = regions.find_regions(data, block=1024, threshold=6.4, relative=True)
     refined = regions.find_regions(data, block=1024, threshold=6.4, relative=True, refine=True)
     assert [(r.start, r.end) for r in plain.regions] == [(r.start, r.end) for r in refined.regions] == [(2048, 4096)]
+
+
+# -- cancelling refinement, clamped edge searches, capped tails, per-scan caches -------------
+
+
+def test_refinement_polls_progress_between_regions(monkeypatch):
+    rng = seeded(40)
+    data = b"".join(random_bytes(rng, 1024) + bytes(1024) for _ in range(100))  # 100 one-block regions
+    assert len(regions.find_regions(data, block=1024, relative=True, refine=True).regions) == 100
+    edges = []
+    original = regions._edge
+
+    def spy(*args, **kwargs):
+        edges.append(args[3])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(regions, "_edge", spy)
+    finished = []
+
+    def stop_on_the_second_finish(done, total):
+        if done == total:
+            finished.append(done)
+        return len(finished) < 2  # 1: the block scan is complete, 2: the first refinement poll
+
+    with pytest.raises(Cancelled):
+        regions.find_regions(data, block=1024, relative=True, refine=True, progress=stop_on_the_second_finish)
+    assert len(finished) == 2 and len(edges) < 100
+
+
+def test_refining_one_large_block_edge_can_be_cancelled(monkeypatch):
+    lead = 1 << 17
+    data = bytes(lead) + random_bytes(seeded(41), 1 << 17)
+    block = 1 << 16
+    (region,) = regions.find_regions(data, block=block, relative=True, refine=True).regions
+    assert region.start == lead + (1 if data[lead] == 0 else 0) and region.end == len(data)
+    calls = []
+    original = regions._edge
+
+    def spy(*args, **kwargs):
+        calls.append("enter")
+        result = original(*args, **kwargs)
+        calls.append("leave")
+        return result
+
+    monkeypatch.setattr(regions, "_edge", spy)
+    finished = []
+
+    def stop_inside_the_edge(done, total):
+        if done == total:
+            finished.append(done)
+        return len(finished) < 3  # 1: block scan complete, 2: before the region, 3: inside the edge search
+
+    with pytest.raises(Cancelled):
+        regions.find_regions(data, block=block, relative=True, refine=True, progress=stop_inside_the_edge)
+    assert calls == ["enter"]
+
+
+def test_edge_search_is_clamped_to_what_one_entropy_call_may_return(monkeypatch):
+    payload = random_bytes(seeded(42), 16384)
+    lead = 8192 + 500
+    data = bytes(lead) + payload + bytes(8192)
+    unclamped = regions.find_regions(data, block=4096, relative=True, refine=True).regions
+    sizes = []
+    original = regions.window_entropies
+
+    def spy(buf, starts, window, **kwargs):
+        sizes.append(len(starts))
+        return original(buf, starts, window, **kwargs)
+
+    monkeypatch.setattr(regions, "window_entropies", spy)
+    monkeypatch.setattr(regions, "MAX_VALUES", 4096)  # radius (4096 - 257) // 2 = 1919 bytes, under one block
+    clamped = regions.find_regions(data, block=4096, relative=True, refine=True).regions
+    assert sizes and max(sizes) <= 4096
+    expected_start = lead + (1 if payload[0] == 0 else 0)
+    expected_end = lead + len(payload) - (1 if payload[-1] == 0 else 0)
+    assert [(r.start, r.end) for r in clamped] == [(r.start, r.end) for r in unclamped] == [
+        (expected_start, expected_end)]
+
+
+class _Lengths:
+    def __init__(self):
+        self.lengths = []
+
+    def add(self, position, length, value):
+        self.lengths.append(length)
+
+
+def test_a_merged_tail_never_exceeds_the_longest_window(monkeypatch):
+    data = random_bytes(seeded(43), 2 * 1000 + 300)
+    merged = _Lengths()
+    assert regions.find_regions(data, block=1000, relative=True, profile=merged).blocks == 2
+    assert merged.lengths == [1000, 1300]  # the short tail joins the last block
+    monkeypatch.setattr(regions, "MAX_WINDOW", 1024)  # 1000 + 300 would exceed it
+    separate = _Lengths()
+    scan = regions.find_regions(data, block=1000, relative=True, profile=separate, min_length=1)
+    assert scan.blocks == 3 and separate.lengths == [1000, 1000, 300]
+    with pytest.raises(InputError):
+        regions.find_regions(data, block=1025)  # still validated against the (patched) maximum
+
+
+def test_relative_scores_compute_the_expectation_once_per_length(monkeypatch):
+    calls = []
+    original = regions.expected_random_entropy
+
+    def spy(length):
+        calls.append(length)
+        return original(length)
+
+    monkeypatch.setattr(regions, "expected_random_entropy", spy)
+    scores = []
+
+    class RecordingRuns(regions._Runs):
+        def add(self, start, length, value, score):
+            scores.append((length, value, score))
+            super().add(start, length, value, score)
+
+    monkeypatch.setattr(regions, "_Runs", RecordingRuns)
+    rng = seeded(44)
+    data = random_bytes(rng, 20 * 1024) + bytes(5 * 1024) + random_bytes(rng, 30 * 1024 + 100)
+    regions.find_regions(data, block=1024, relative=True)
+    assert sorted(calls) == [1024, 1124]  # once per distinct block length (the tail joins the last block)
+    assert scores and all(score == regions.block_score(value, length, True) for length, value, score in scores)
+    calls.clear()
+    regions.find_regions(data, block=1024)  # raw scores need no expectation at all
+    assert calls == []
+
+
+def test_block_score_with_a_known_expectation_is_bit_identical():
+    rng = random.Random(45)
+    for _ in range(300):
+        length = rng.choice((0, 1, 2, 3, 16, 64, 100, 256, 1000, 1024, rng.randint(2, 70000)))
+        value = rng.choice((0.0, -1.0, math.nan, 8.0, rng.uniform(0.0, 8.0)))
+        top = entropy.expected_random_entropy(length)
+        reference = 0.0 if top <= 0.0 or not value > 0.0 else 8.0 * min(value / top, 1.0)
+        assert regions.block_score(value, length, True, expected=top) == regions.block_score(value, length, True)
+        assert regions.block_score(value, length, True) == reference
+        assert entropy.relative_entropy(value, length, expected=top) == entropy.relative_entropy(value, length)

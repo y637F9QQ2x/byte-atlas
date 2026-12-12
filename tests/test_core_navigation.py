@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import random
+import time
 
 import pytest
 
@@ -64,6 +65,22 @@ def test_parse_pixel(text, expected):
 def test_parse_pixel_rejects_bad_input(text):
     with pytest.raises(InputError):
         navigation.parse_pixel(text, 512)
+
+
+def test_long_pixel_text_is_refused_quickly():
+    # the regular expression backtracks quadratically over long whitespace runs: such text is refused unmatched
+    started = time.perf_counter()
+    for text in ("1" + " " * 100000 + "x", "1" + " " * 78 + "2", "\t" * 50000 + "1," + " " * 50000 + "2y"):
+        with pytest.raises(InputError):
+            navigation.parse_pixel(text, 512)
+    assert time.perf_counter() - started < 1.0  # an algorithmic regression guard, not a benchmark
+    with pytest.raises(InputError, match="enter the pixel as two numbers"):
+        navigation.parse_pixel("7" * (navigation.MAX_PIXEL_TEXT + 1), 512)
+    # padding around a pixel is stripped first, however long it is
+    assert navigation.parse_pixel(" " * 100000 + "12, 7" + "\n" * 1000, 512) == (12, 7)
+    assert navigation.parse_pixel("  12   7  ", 512) == (12, 7)
+    assert navigation.parse_pixel("(12;7)", 512) == (12, 7)
+    assert navigation.parse_pixel("12, 7", 512) == (12, 7)
 
 
 def test_fuzz_tile_and_pixel_mapping():

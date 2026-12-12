@@ -1,86 +1,89 @@
 from __future__ import annotations
 
-import base64
-import hashlib
 import io
-import os
 import random
 import zlib
 
 import pytest
-from _support import PNGSUITE, SIGNATURE, chunk, ihdr, png_file, pngsuite, random_bytes, scanlines, seeded, simple_png
+from _support import (
+    SIGNATURE,
+    chunk,
+    encode_png,
+    ihdr,
+    png_file,
+    random_bytes,
+    scanlines,
+    seeded,
+    simple_png,
+)
 
 from byte_atlas.core import png_reader, png_writer
 from byte_atlas.core.errors import InputError, ParseError
 
-# The widely published 1 x 1 PNG holding one red pixel.
-RED_PIXEL_PNG = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
-)
+# Every PNG below is generated here, from the PNG specification, by the helpers in _support (which do
+# not use the code under test).  The repository bundles no third-party image files.
 
-# PngSuite (Willem van Schaik, http://www.schaik.com/pngsuite/): SHA-256 of each file, and for
-# the 8-bit RGB images the SHA-256 of the decoded RGB data as produced by Pillow 12.2.0.
-PNGSUITE_FILES = {
-    "basi2c08.png": "b2690d4475cdc39faf5a7d2de20de4e14eb96c6360fa791ec2003b4085ecacde",
-    "basn0g08.png": "268d061075d1dd2eeec62b31303d09f6998549e1bfb447a5f09c80a2b0978ac3",
-    "basn2c08.png": "c90e86090a625661b19960cafdde6e347d6e32d73837aaae533f66dd3f099506",
-    "basn6a08.png": "559c594166eb156f461c9beff0f053196730dc998fdb0d2b801c89e6680860a5",
-    "f00n2c08.png": "0fe92b2aa2da04c885d1dbd85c834716f6cdd946364d97dcd597bb79d9e14427",
-    "f01n2c08.png": "ef072ec6815ebf9b33e0553d2e4e4e7ed6911860a2512c67bcd10a9f0f09b9de",
-    "f02n2c08.png": "ca4b937b3c587d5c007f193a2eec14dc96b0d23ff7d6aa9004e3badd1af9fe8f",
-    "f03n2c08.png": "2d101e3ef4f78a69437034671e93fe11faac0cfc4d44210dcca1b944caa886f7",
-    "f04n2c08.png": "c365c24153cb69fd3c162f00b296ae23a71a1595645d1aeb0ad23af680d7b4be",
-    "oi1n2c16.png": "1e1c28ec0ee5da6224404b4005076dd30e2335a1a80c0ca722046a245c4a2b3b",
-    "tbrn2c08.png": "8223d8b0c5f84b149f0c1f0e1f658346e07fcbd03ffc02b2e9eeea1481eb19bf",
-    "xc1n0g08.png": "4059f7e6a1c5bac1801f70e09f9ec1e1297dcdce34055c13ab2703d6d9613c7e",
-    "xc9n2c08.png": "e252a0e7df3e794e52ce4a831edafef76e7043d0d8d84019db0f7fd0b30e20f4",
-    "xcrn0g04.png": "3c0c2a68dd416a7be79400e0e2ceb358ba3191d5309d4bad9dd04b32ff6d5b60",
-    "xcsn0g01.png": "71e4b2826f61556eda39f3a93c8769b14d3ac90f135177b9373061199dbef39a",
-    "xd0n2c08.png": "c1287690808e809dc5d4fb89d8a7fd69ed93521f290abd42021ca00a061a1ba4",
-    "xd3n2c08.png": "00b53c3bbd0641454521b982bc6f6bcfda7c91f1874cefb3a9bac37d80a1a269",
-    "xd9n2c08.png": "16e5b40fb2600db1af20fb79ff715c2869255e2d4bef20702f16534e5dd6a847",
-    "xdtn0g01.png": "f9d1fb2a708703518368c392c74765a6e3e5b49dbb9717df3974452291032df9",
-    "xhdn0g08.png": "318864720c8fc0dbe4884035f2183cc3bd3d92ec60d447879982942600e9fe2e",
-    "xlfn0g04.png": "968fd21abb8acf40fbca90676de3abcb3a6e35b01ba7a3b9190184eafb99c83d",
-    "xs1n0g01.png": "776701227c7094dd10b78f508430b8ea4f03471d072096382cbcca628dea1d2b",
-    "xs2n0g01.png": "9dd7e93ba9211f0caee09d8f12e37742936c469f45fcad21e577c9f0640cf99e",
-    "xs4n0g01.png": "166c8633d116d1c26631cb98f3a75340cf4385fa7ae6a67913bc78e709bcb30d",
-    "xs7n0g01.png": "7a380568beeac969908196ac89cd2347c96ac2f26fdc2b8e0314b62c59f0e308",
-    "z00n2c08.png": "e4767d3259e1b331c9ece9fb07fc30f385879ac12b3cd0e1cb923f3bfac81dcf",
-    "z03n2c08.png": "939abfc6e0a3e349bb5bcd8c4e427a6cdb2c7e0c23a773aefa1c4fc9f07e4cb4",
-    "z06n2c08.png": "21652fe42f472acd83dcb207806add5737db0020b21d6b38b0a00be3e9e37990",
-    "z09n2c08.png": "98d90a7e61aa1a9ac9d99af44dd25c70cd5a7b4a11a85da60f82923e18a78f9f",
+# One red pixel: IHDR 1 x 1, 8-bit RGB; one scanline with filter type 0 followed by (255, 0, 0).
+RED_PIXEL_PNG = png_file(ihdr(1, 1), chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00")), chunk(b"IEND"))
+
+SIDE = 32
+
+
+def _pixels(channels, seed, *, depth=8):
+    """``SIDE x SIDE`` pixels of a gradient with a little noise, so every filter type has work to do."""
+    rng = seeded(seed)
+    width = depth // 8
+    return bytes(
+        ((x * 8 + y * 5 + channel * 40) ^ rng.randrange(8)) & 0xFF
+        for y in range(SIDE) for x in range(SIDE) for channel in range(channels) for _ in range(width)
+    )
+
+
+RGB = _pixels(3, 1)
+# The same pixels with a white block in the top-left corner, for the transparent-colour image.
+RGB_WITH_WHITE = bytes(255 if (index // 3) % SIDE < 4 and index // (3 * SIDE) < 4 else value
+                       for index, value in enumerate(RGB))
+
+#: Images the reader decodes: name -> (PNG, expected RGB bytes, expected transparent colour).
+DECODED = {
+    "rgb8": (encode_png(RGB, SIDE, SIDE), RGB, None),
+    **{f"rgb8-filter-{kind}": (encode_png(RGB, SIDE, SIDE, kind=kind), RGB, None) for kind in range(5)},
+    **{f"rgb8-zlib-{level}": (encode_png(RGB, SIDE, SIDE, level=level), RGB, None) for level in (0, 3, 6, 9)},
+    "rgb8-trns-white": (encode_png(RGB_WITH_WHITE, SIDE, SIDE, extra_before_idat=[chunk(b"tRNS", b"\x00\xff" * 3)]),
+                        RGB_WITH_WHITE, (255, 255, 255)),
 }
-DECODED_RGB = {
-    "basn2c08.png": "3ff78c7d0ac9033c81fbcc389478d7a594ef5508979e1b6a63cfd5b7f1949beb",
-    "f00n2c08.png": "48ebbeec090aeee19eaf5c530de7206558ebeb7e764b3d64622b23f7d35d8c34",
-    "f01n2c08.png": "83c42af816dfbfe062ab0556496475918886770ae49282f0cf9772a0c0429006",
-    "f02n2c08.png": "e23c806d2ff0b835bf8106530be6fe47a9c252780904931525ce44a72c7e937e",
-    "f03n2c08.png": "fa2426c1c6eae9e320c1dd24934dfd2174441e3d6c2c89b58f26568073715b4e",
-    "f04n2c08.png": "0e5f940eb50e220ecc68536b9adc6dd8f408c7d069a080b7865a999e99e1a405",
-    "tbrn2c08.png": "ebefb12e340b9af9e649bebb3506b17e89726a47af24cfa9fd03a918ee5599c3",
-    "z00n2c08.png": "2d2e86be37826088a285f0420d94744c522bdb162202ab5ea5fc3c14a1fb3aae",
-    "z03n2c08.png": "2d2e86be37826088a285f0420d94744c522bdb162202ab5ea5fc3c14a1fb3aae",
-    "z06n2c08.png": "2d2e86be37826088a285f0420d94744c522bdb162202ab5ea5fc3c14a1fb3aae",
-    "z09n2c08.png": "2d2e86be37826088a285f0420d94744c522bdb162202ab5ea5fc3c14a1fb3aae",
+#: Valid PNG files in formats the reader does not decode.
+UNSUPPORTED = {
+    "rgb8-adam7": encode_png(RGB, SIDE, SIDE, interlace=1),
+    "grey8": encode_png(_pixels(1, 2), SIDE, SIDE, color=0),
+    "rgba8": encode_png(_pixels(4, 3), SIDE, SIDE, color=6),
+    "rgb16": encode_png(_pixels(3, 4, depth=16), SIDE, SIDE, depth=16),
 }
-UNSUPPORTED = ["basi2c08.png", "basn0g08.png", "basn6a08.png", "oi1n2c16.png"]
-CORRUPT = {
-    "xs1n0g01.png": "signature",
-    "xs2n0g01.png": "signature",
-    "xs4n0g01.png": "signature",
-    "xs7n0g01.png": "signature",
-    "xcrn0g04.png": "signature",
-    "xlfn0g04.png": "signature",
-    "xhdn0g08.png": "CRC",
-    "xcsn0g01.png": "CRC",
-    "xc1n0g08.png": "colour type",
-    "xc9n2c08.png": "colour type",
-    "xd0n2c08.png": "bit depth",
-    "xd3n2c08.png": "bit depth",
-    "xd9n2c08.png": "bit depth",
-    "xdtn0g01.png": "IDAT",
-}
+
+
+def _corrupt():
+    """Damaged files: name -> (PNG, expected message)."""
+    good = DECODED["rgb8"][0]
+    idat = chunk(b"IDAT", zlib.compress(scanlines([bytes(3)])))
+    cases = {}
+    for index in range(8):
+        damaged = bytearray(good)
+        damaged[index] ^= 0x20
+        cases[f"signature-byte-{index}"] = (bytes(damaged), "signature")
+    cases["signature-cr-for-lf"] = (good.replace(b"\r\n", b"\r\r", 1), "signature")
+    cases["signature-lf-for-cr"] = (good.replace(b"\r\n", b"\n\n", 1), "signature")
+    header = png_file(ihdr(1, 1))
+    cases["ihdr-crc"] = (header[:-1] + bytes((header[-1] ^ 1,)) + idat + chunk(b"IEND"), "CRC")
+    cases["idat-crc"] = (header + idat[:-1] + bytes((idat[-1] ^ 1,)) + chunk(b"IEND"), "CRC")
+    for color in (1, 9):
+        cases[f"colour-type-{color}"] = (png_file(ihdr(1, 1, color=color), idat, chunk(b"IEND")), "colour type")
+    for depth in (0, 3, 99):
+        cases[f"bit-depth-{depth}"] = (png_file(ihdr(1, 1, depth=depth), idat, chunk(b"IEND")), "bit depth")
+    cases["no-idat"] = (png_file(ihdr(1, 1), chunk(b"tEXt", b"k\x00v"), chunk(b"IEND")), "IDAT")
+    return cases
+
+
+CORRUPT = _corrupt()
 
 
 def _split(png):
@@ -97,41 +100,38 @@ def _join(chunks):
     return png_file(*(chunk(kind, data) for kind, data in chunks))
 
 
-def test_pngsuite_files_are_intact():
-    assert sorted(os.listdir(PNGSUITE)) == sorted(list(PNGSUITE_FILES) + ["PROVENANCE.md"])
-    for name, digest in PNGSUITE_FILES.items():
-        assert hashlib.sha256(pngsuite(name)).hexdigest() == digest, name
+@pytest.mark.parametrize("name", sorted(DECODED))
+def test_synthetic_rgb_images_decode(name):
+    png, rgb, transparent = DECODED[name]
+    image = png_reader.read_png(png)
+    assert (image.width, image.height) == (SIDE, SIDE)
+    assert image.rgb == rgb
+    assert image.transparent == transparent
 
 
-@pytest.mark.parametrize("name", sorted(DECODED_RGB))
-def test_pngsuite_rgb_images_decode(name):
-    image = png_reader.read_png(pngsuite(name))
-    assert (image.width, image.height) == (32, 32)
-    assert hashlib.sha256(image.rgb).hexdigest() == DECODED_RGB[name]
-    assert image.transparent == ((255, 255, 255) if name == "tbrn2c08.png" else None)
-
-
-def test_pngsuite_filter_images_use_the_named_filter():
+def test_synthetic_filter_images_use_the_named_filter():
     for kind in range(5):
-        chunks = _split(pngsuite(f"f0{kind}n2c08.png"))
+        chunks = _split(DECODED[f"rgb8-filter-{kind}"][0])
         raw = zlib.decompress(b"".join(data for tag, data in chunks if tag == b"IDAT"))
-        filters = {raw[row * (1 + 32 * 3)] for row in range(32)}
+        filters = {raw[row * (1 + SIDE * 3)] for row in range(SIDE)}
         assert filters == {kind}, kind
+        assert len(raw) == SIDE * (1 + SIDE * 3)
 
 
-@pytest.mark.parametrize("name", UNSUPPORTED)
-def test_pngsuite_formats_outside_rgb8_are_reported_as_unsupported(name):
+@pytest.mark.parametrize("name", sorted(UNSUPPORTED))
+def test_formats_outside_rgb8_are_reported_as_unsupported(name):
     with pytest.raises(ParseError, match="unsupported"):
-        png_reader.read_png(pngsuite(name))
+        png_reader.read_png(UNSUPPORTED[name])
 
 
 @pytest.mark.parametrize("name", sorted(CORRUPT))
-def test_pngsuite_corrupt_files_are_rejected(name):
-    with pytest.raises(ParseError, match=CORRUPT[name]):
-        png_reader.read_png(pngsuite(name))
+def test_corrupt_files_are_rejected(name):
+    png, message = CORRUPT[name]
+    with pytest.raises(ParseError, match=message):
+        png_reader.read_png(png)
 
 
-def test_widely_published_red_pixel():
+def test_one_red_pixel_built_from_the_specification():
     image = png_reader.read_png(RED_PIXEL_PNG)
     assert (image.width, image.height, image.rgb) == (1, 1, b"\xff\x00\x00")
     assert image.pixel(0, 0) == (255, 0, 0)
@@ -393,17 +393,23 @@ def test_decodes_pillow_output_with_adaptive_filters():
         assert decoded.rgb == raw and decoded.transparent == (1, 2, 3)
 
 
-def test_pillow_agrees_on_the_pngsuite_images():
+def test_pillow_agrees_on_the_synthetic_images():
+    # An independent decoder confirms both the generated corpus and the reader.
     image_module = pytest.importorskip("PIL.Image")
-    for name in DECODED_RGB:
-        with image_module.open(io.BytesIO(pngsuite(name))) as image:
+    for name, (png, rgb, _) in DECODED.items():
+        with image_module.open(io.BytesIO(png)) as image:
             image.load()
-            assert image.tobytes() == png_reader.read_png(pngsuite(name)).rgb, name
+            assert image.tobytes() == rgb == png_reader.read_png(png).rgb, name
+    expected = {"rgb8-adam7": ("RGB", RGB), "grey8": ("L", _pixels(1, 2)), "rgba8": ("RGBA", _pixels(4, 3))}
+    for name, (mode, raw) in expected.items():
+        with image_module.open(io.BytesIO(UNSUPPORTED[name])) as image:
+            image.load()
+            assert image.mode == mode and image.size == (SIDE, SIDE) and image.tobytes() == raw, name
 
 
 def _seed_files():
     rng = seeded(99)
-    files = [RED_PIXEL_PNG, pngsuite("f04n2c08.png"), pngsuite("tbrn2c08.png"), pngsuite("z09n2c08.png")]
+    files = [RED_PIXEL_PNG, DECODED["rgb8-filter-4"][0], DECODED["rgb8-trns-white"][0], DECODED["rgb8-zlib-9"][0]]
     for kind in range(5):
         width, height = rng.randint(1, 6), rng.randint(1, 6)
         raw = random_bytes(rng, width * height * 3)

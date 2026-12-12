@@ -2,7 +2,9 @@
 
 Counting runs at C speed: the buffer is viewed twice as a sequence of 16-bit
 words (starting at offset 0 and at offset 1), which together cover every
-adjacent pair exactly once, and the words are tallied with ``Counter``.
+adjacent pair exactly once, and the words are tallied with ``Counter`` in
+slices of at most ``_WORDS_PER_CALL`` words, so no single C call covers a
+large buffer.
 """
 
 from __future__ import annotations
@@ -24,6 +26,10 @@ PAIR_COUNT = 1 << 16
 # (little-endian hosts); probed once, never modified.
 _FIRST_BYTE_IS_LOW = memoryview(b"\x01\x02").cast("H")[0] == 0x0201
 
+#: Most 16-bit words counted per Counter.update call (about 10 ms of C work), so a
+#: large buffer never holds the GIL in one long C call.
+_WORDS_PER_CALL = 1 << 16
+
 
 def pair_index(first: int, second: int) -> int:
     """Index of the pair ``(first, second)`` in :func:`byte_pair_counts` output."""
@@ -36,6 +42,17 @@ def _split_word(word: int, first_is_low: bool) -> Tuple[int, int]:
     return word >> 8, word & 0xFF
 
 
+def _count_words(counter: Counter, view: memoryview, start: int, stop: int) -> None:
+    """Count the 16-bit words of ``view[start:stop]`` (``stop - start`` is even) in slices of _WORDS_PER_CALL words.
+
+    Every slice starts at an even offset from ``start`` and has an even length,
+    so the words counted are exactly those of the whole range.
+    """
+    step = 2 * _WORDS_PER_CALL
+    for low in range(start, stop, step):
+        counter.update(view[low:min(low + step, stop)].cast("H"))
+
+
 def _tally(buf: bytes, first_is_low: bool) -> List[int]:
     flat = [0] * PAIR_COUNT
     size = len(buf)
@@ -44,10 +61,10 @@ def _tally(buf: bytes, first_is_low: bool) -> List[int]:
     words: Counter = Counter()
     view = memoryview(buf)
     even = size & ~1  # pairs (0, 1), (2, 3), ...
-    words.update(view[:even].cast("H"))
+    _count_words(words, view, 0, even)
     odd = (size - 1) & ~1  # pairs (1, 2), (3, 4), ...
     if odd:
-        words.update(view[1:1 + odd].cast("H"))
+        _count_words(words, view, 1, 1 + odd)
     for word, count in words.items():
         first, second = _split_word(word, first_is_low)
         flat[(first << 8) | second] = count
@@ -75,10 +92,10 @@ class PairCounter:
         if size < 2:
             return
         view = memoryview(buf)
-        self._words.update(view[:size & ~1].cast("H"))
+        _count_words(self._words, view, 0, size & ~1)
         odd = (size - 1) & ~1
         if odd:
-            self._words.update(view[1:1 + odd].cast("H"))
+            _count_words(self._words, view, 1, 1 + odd)
 
     def add(self, data: Any) -> None:
         """Count the pairs of ``data`` and the pair joining it to the previous piece."""

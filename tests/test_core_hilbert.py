@@ -1,50 +1,26 @@
 from __future__ import annotations
 
 import ast
-import hashlib
 import inspect
 import random
 
 import pytest
-from _support import seeded
+from _support import hilbert_walk, seeded
 
 from byte_atlas.core import hilbert
 from byte_atlas.core.errors import InputError
 
-# OEIS A059252 / A059253, "Hilbert's Hamiltonian walk on N X N projected onto x axis" /
-# "... onto y axis", terms 0..63, copied from the b-files
-# https://oeis.org/A059252/b059252.txt and https://oeis.org/A059253/b059253.txt.
-A059252 = (
-    0, 0, 1, 1, 2, 3, 3, 2, 2, 3, 3, 2, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 2, 2, 3,
-    4, 5, 5, 4, 4, 4, 5, 5, 6, 6, 7, 7, 7, 6, 6, 7, 7, 7, 6, 6, 5, 4, 4, 5, 5, 4, 4, 5, 6, 6, 7, 7,
-)
-A059253 = (
-    0, 1, 1, 0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 2, 2, 3, 4, 4, 5, 5, 6, 7, 7, 6, 6, 7, 7, 6, 5, 5, 4, 4,
-    4, 4, 5, 5, 6, 7, 7, 6, 6, 7, 7, 6, 5, 5, 4, 4, 3, 2, 2, 3, 3, 3, 2, 2, 1, 1, 0, 0, 0, 1, 1, 0,
-)
-# SHA-256 over the terms (one byte each) of the same b-files: all 65536 terms (n = 0..65535),
-# and the first 16384 terms.
-A059252_SHA256 = "71896249347d2c99f7e4815c0e30946510a53e3b7e0f5354bd43b65f4947a047"
-A059253_SHA256 = "be7479844146d8592ca533484b1b6f22b0660ffb9de4658beb753900a54e386c"
-A059252_16384_SHA256 = "3ec89a3b7bc76f61dc78b30277cd577d1105439219e504f29865ba93cd0fa279"
-A059253_16384_SHA256 = "3bea389c31026089fee22ff4c8bab27f9f5572561b0eda2bad47d8f36baabccb"
 
-
-def _digest(values) -> str:
-    # one byte per term (an array("H") would otherwise contribute its raw two-byte items)
-    return hashlib.sha256(bytes(list(values))).hexdigest()
-
-
-def test_odd_orders_follow_the_oeis_walk():
-    for n in (2, 8):
-        for d in range(n * n):
-            assert hilbert.d2xy(n, d) == (A059252[d], A059253[d]), (n, d)
-
-
-def test_even_orders_follow_the_transposed_oeis_walk():
-    assert hilbert.d2xy(1, 0) == (0, 0)
-    for d in range(16):
-        assert hilbert.d2xy(4, d) == (A059253[d], A059252[d]), d
+@pytest.mark.parametrize("order", range(0, 9))
+def test_curve_matches_the_l_system_walk(order):
+    # hilbert_walk builds the curve with a turtle and rewriting rules, independently of the code under test.
+    walk = hilbert_walk(order)
+    n = 1 << order
+    assert len(walk) == n * n
+    xs, ys = hilbert.curve(order)
+    assert list(zip(xs, ys)) == walk
+    assert [hilbert.d2xy(n, d) for d in range(n * n)] == walk
+    assert [hilbert.xy2d(n, x, y) for x, y in walk] == list(range(n * n))
 
 
 def test_order_4_table():
@@ -55,21 +31,14 @@ def test_order_4_table():
     assert [hilbert.xy2d(4, x, y) for x, y in expected] == list(range(16))
 
 
-def test_order_8_curve_matches_the_full_oeis_b_files():
-    xs, ys = hilbert.curve(8)
-    assert len(xs) == len(ys) == 65536
-    # even order: x is the OEIS y-projection and y the x-projection
-    assert _digest(ys) == A059252_SHA256
-    assert _digest(xs) == A059253_SHA256
-    scalar = [hilbert.d2xy(256, d) for d in range(65536)]
-    assert _digest(y for _, y in scalar) == A059252_SHA256
-    assert _digest(x for x, _ in scalar) == A059253_SHA256
-
-
-def test_order_7_curve_matches_the_oeis_prefix():
-    xs, ys = hilbert.curve(7)
-    assert _digest(xs) == A059252_16384_SHA256
-    assert _digest(ys) == A059253_16384_SHA256
+def test_each_order_is_four_placed_copies_of_the_previous_one():
+    # The construction from the module documentation, checked against the turtle walk.
+    for order in range(1, 8):
+        half = 1 << (order - 1)
+        smaller, larger = hilbert_walk(order - 1), hilbert_walk(order)
+        placed = ([(y, x) for x, y in smaller] + [(x, y + half) for x, y in smaller]
+                  + [(x + half, y + half) for x, y in smaller] + [(2 * half - 1 - y, half - 1 - x) for x, y in smaller])
+        assert placed == larger, order
 
 
 @pytest.mark.parametrize("order", range(0, 8))

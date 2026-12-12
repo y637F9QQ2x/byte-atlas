@@ -63,6 +63,8 @@ MAX_SPAN_ROWS = 64
 LINK_PREFIX = "binaryninja://?expr="
 
 _MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+!|~-])")
+#: C0 control characters and DEL: a CR or LF would end a table row or heading early.
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _UNITS = ("KiB", "MiB", "GiB", "TiB", "PiB")
 
 
@@ -93,7 +95,8 @@ def data_uri(png: Any) -> str:
 
 
 def _escape_markdown(text: str) -> str:
-    return _MARKDOWN_SPECIAL.sub(r"\\\1", html.escape(str(text), quote=False))
+    """One line of Markdown showing ``text`` literally (control characters become spaces)."""
+    return _MARKDOWN_SPECIAL.sub(r"\\\1", html.escape(_CONTROL.sub(" ", str(text)), quote=False))
 
 
 def _range(start: int, end: int) -> str:
@@ -462,19 +465,19 @@ def hilbert_report(
 
 
 def _budget_notes(result: HilbertMap) -> List[str]:
-    """What sampling (``byteatlas.maxBytes``) did to the map, and any warning about the entropy window."""
+    """What sampling (``byte_atlas.maxBytes``) did to the map, and any warning about the entropy window."""
     layout = result.layout
     budget = result.budget
     notes: List[str] = []
     if budget is not None and layout.length > budget:
-        head = f"The source holds {layout.length:,} bytes, more than byteatlas.maxBytes ({budget:,})"
+        head = f"The source holds {layout.length:,} bytes, more than byte_atlas.maxBytes ({budget:,})"
         if result.sampled:
             text = (f"{head}: every pixel was computed from {_count(result.sample, 'byte')} in the middle of its "
                     "chunk, so the whole source is shown.")
             if result.samples_lengthened:
                 text += (f" Entropy samples are never shorter than {_count(result.sample, 'byte')} (a window of a "
                          "few bytes cannot tell data from noise), so this map read "
-                         f"{format_size(result.bytes_read)}, more than byteatlas.maxBytes.")
+                         f"{format_size(result.bytes_read)}, more than byte_atlas.maxBytes.")
         elif result.mode == "entropy":
             text = (f"{head}, but samples that fit it would have been shorter than the entropy window "
                     f"({_count(result.window, 'byte')}) and shown noise instead of the data, so all "
@@ -485,8 +488,8 @@ def _budget_notes(result: HilbertMap) -> List[str]:
     if result.window_shrunk:
         notes.append(f"Warning: the entropy window was shortened from the configured "
                      f"{_count(result.requested_window, 'byte')} to {_count(result.window, 'byte')} to stay close to "
-                     "byteatlas.maxBytes. Shorter windows score less reliably; raise byteatlas.maxBytes or lower "
-                     "byteatlas.hilbertOrder to use the full window.")
+                     "byte_atlas.maxBytes. Shorter windows score less reliably; raise byte_atlas.maxBytes or lower "
+                     "byte_atlas.hilbertOrder to use the full window.")
     elif result.mode == "entropy" and result.window < result.requested_window:
         notes.append(f"The source is shorter than the configured entropy window "
                      f"({_count(result.requested_window, 'byte')}), so every pixel uses all "

@@ -6,7 +6,7 @@ import re
 import pytest
 from _support import random_bytes, seeded
 
-from byte_atlas.core import colormap, hilbert, png_reader, renderer
+from byte_atlas.core import colormap, entropy, hilbert, png_reader, renderer
 from byte_atlas.core.errors import Cancelled, InputError
 from byte_atlas.core.stream import bytes_reader
 
@@ -516,3 +516,121 @@ def test_windows_longer_than_the_maximum_come_from_the_middle_of_the_chunk(monke
     result = renderer.hilbert_map(data, 0, "entropy", window=256)
     assert result.window == 1024 and result.layout.bytes_per_pixel == 4096
     assert _decode(result.png).pixel(0, 0) == BLUE  # bytes [1536, 2560): zeros only
+
+
+# -- class and value windows longer than one read ---------------------------------------------
+
+_MIB = 1 << 20
+
+
+def _class_reference(piece, blend):
+    """Swatch of a class-mode pixel computed from the whole window at once."""
+    classes = piece.translate(entropy.CLASS_TABLE)
+    counts = tuple(classes.count(bytes((cls,))) for cls in range(entropy.CLASS_COUNT))
+    if blend:
+        return tuple(colormap.blend_class_colors(counts))
+    best = max(range(entropy.CLASS_COUNT), key=lambda cls: (counts[cls], -cls))  # ties go to the lower class
+    return tuple(colormap.CLASS_COLORS[best])
+
+
+def _window_reference(piece, mode, blend):
+    if mode == "class":
+        return _class_reference(piece, blend)
+    return tuple(colormap.value_to_rgb(sum(piece) // len(piece)))
+
+
+def _canvas_pixel(result, index):
+    side = result.layout.side
+    x, y = hilbert.d2xy(side, index)
+    offset = (y * side + x) * 3
+    return tuple(result.canvas[offset:offset + 3])
+
+
+def _four_large_pixels():
+    """20 MiB: four 5 MiB pixels at order 1, each with a different class mix and mean."""
+    part = 5 * _MIB
+    return (
+        bytes(range(256)) * (part // 256)
+        + (b"Hello, World! " * (part // 14 + 1))[:part]
+        + bytes(part - 1000) + b"\xff" * 1000
+        + b"\xff" * (3 * _MIB) + b"\x01" * (2 * _MIB)
+    )
+
+
+@pytest.mark.parametrize("mode,blend", [("class", False), ("class", True), ("value", False)])
+def test_class_and_value_windows_longer_than_a_read_are_streamed(mode, blend):
+    data = _four_large_pixels()
+    reader = _CountingReader(data)
+    result = renderer.hilbert_map_source(reader, len(data), 1, mode, blend=blend)
+    assert result.layout.bytes_per_pixel == 5 * _MIB and result.layout.pixels_used == 4
+    assert not result.sampled and result.bytes_read == len(data)
+    assert max(size for _, size in reader.calls) <= renderer.DEFAULT_CHUNK
+    part = result.layout.bytes_per_pixel
+    expected = [_window_reference(data[index * part:(index + 1) * part], mode, blend) for index in range(4)]
+    assert [_canvas_pixel(result, index) for index in range(4)] == expected
+    assert len(set(expected)) > 1  # the pixels really differ
+
+
+@pytest.mark.parametrize("mode,blend", [("class", False), ("class", True), ("value", False)])
+def test_sampled_windows_longer_than_a_read_are_streamed(monkeypatch, mode, blend):
+    data = random_bytes(seeded(31), 1 << 19) + (b"text " * 110000)[:1 << 19]  # 256 KiB per pixel at order 1
+    budget = 4 * 100000
+    whole = renderer.hilbert_map_source(bytes_reader(data), len(data), 1, mode, blend=blend, max_bytes=budget)
+    monkeypatch.setattr(renderer, "DEFAULT_CHUNK", 1 << 16)
+    reader = _CountingReader(data)
+    result = renderer.hilbert_map_source(reader, len(data), 1, mode, blend=blend, max_bytes=budget)
+    assert result.sampled and result.sample == 100000 > renderer.DEFAULT_CHUNK
+    assert max(size for _, size in reader.calls) <= renderer.DEFAULT_CHUNK
+    assert result.bytes_read == whole.bytes_read == budget
+    assert result.canvas == whole.canvas and result.png == whole.png
+    part = result.layout.bytes_per_pixel
+    starts = [index * part + (part - result.sample) // 2 for index in range(4)]
+    expected = [_window_reference(data[start:start + result.sample], mode, blend) for start in starts]
+    assert [_canvas_pixel(result, index) for index in range(4)] == expected
+
+
+def test_streamed_windows_report_progress_and_can_be_cancelled(monkeypatch):
+    monkeypatch.setattr(renderer, "DEFAULT_CHUNK", 1 << 12)
+    data = bytes(range(256)) * 256  # 16 KiB per pixel at order 1
+    calls = []
+    renderer.hilbert_map_source(bytes_reader(data), len(data), 1, "value",
+                                progress=lambda done, total: calls.append((done, total)))
+    assert calls and [done for done, _ in calls] == sorted(done for done, _ in calls)
+    assert calls[-1] == (renderer.PROGRESS_TOTAL, renderer.PROGRESS_TOTAL)
+    seen = []
+
+    def stop_on_the_second_piece(done, total):
+        seen.append(done)
+        return len(seen) < 2
+
+    with pytest.raises(Cancelled):
+        renderer.hilbert_map_source(bytes_reader(data), len(data), 1, "class", progress=stop_on_the_second_piece)
+    assert len(seen) == 2
+
+
+def test_entropy_colours_compute_the_random_expectation_once_per_map(monkeypatch):
+    calls = []
+    original_expected = renderer.expected_random_entropy
+
+    def counting(length):
+        calls.append(length)
+        return original_expected(length)
+
+    checked = []
+    original_relative = renderer.relative_entropy
+
+    def checking(value, length, *, expected=None):
+        result = original_relative(value, length, expected=expected)
+        # the colour is exactly what the uncached computation gives
+        assert expected is not None and result == original_relative(value, length)
+        checked.append(value)
+        return result
+
+    monkeypatch.setattr(renderer, "expected_random_entropy", counting)
+    monkeypatch.setattr(renderer, "relative_entropy", checking)
+    data = random_bytes(seeded(32), 20000) + bytes(5000) + (b"text " * 2000)
+    result = renderer.hilbert_map(data, 5, "entropy")
+    assert calls == [result.window] and len(set(checked)) > 3
+    calls.clear()
+    renderer.hilbert_map(data, 5, "class")
+    assert calls == []

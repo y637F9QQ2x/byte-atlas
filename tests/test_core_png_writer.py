@@ -10,10 +10,16 @@ from _support import crc32_bitwise, random_bytes, seeded
 from byte_atlas.core import png_common, png_reader, png_writer
 from byte_atlas.core.errors import InputError
 
-# Every PNG ends with this IEND chunk (length 0, "IEND", CRC 0xAE426082).
-IEND = bytes.fromhex("0000000049454e44ae426082")
-# IHDR of a 1 x 1, 8-bit RGB image, as found in the widely published 1 x 1 PNG files.
-IHDR_1X1_RGB8 = bytes.fromhex("0000000d4948445200000001000000010802000000907753de")
+
+def _spec_chunk(kind, data):
+    """A chunk assembled by hand as the PNG specification lays it out: length, type, data, CRC-32 of type + data."""
+    return len(data).to_bytes(4, "big") + kind + data + crc32_bitwise(kind + data).to_bytes(4, "big")
+
+
+# Every PNG ends with an IEND chunk, which holds no data.
+IEND = _spec_chunk(b"IEND", b"")
+# IHDR of a 1 x 1 image: width 1, height 1, bit depth 8, colour type 2 (RGB), compression, filter and interlace 0.
+IHDR_1X1_RGB8 = _spec_chunk(b"IHDR", (1).to_bytes(4, "big") * 2 + bytes((8, 2, 0, 0, 0)))
 
 
 def _chunks(png):
@@ -67,9 +73,14 @@ def _reference_filter(raw, width, height, kind):
 
 
 def test_crc32_check_value():
-    # CRC-32/ISO-HDLC (the PNG CRC) check value from the CRC catalogue
-    assert png_common.crc32(b"123456789") == 0xCBF43926 == crc32_bitwise(b"123456789")
+    # The CRC-32 of the ASCII digits 1 to 9, from the bit-by-bit definition and from zlib (two independent
+    # implementations), is the usual check value 0xCBF43926.
+    assert png_common.crc32(b"123456789") == crc32_bitwise(b"123456789") == zlib.crc32(b"123456789") == 0xCBF43926
     assert png_common.crc32(b"") == 0
+    rng = seeded(5)
+    for size in (1, 2, 3, 100, 1000):
+        data = random_bytes(rng, size)
+        assert png_common.crc32(data) == crc32_bitwise(data)
 
 
 def test_iend_and_ihdr_known_answers():

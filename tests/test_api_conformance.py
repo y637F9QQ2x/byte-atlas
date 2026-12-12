@@ -224,3 +224,37 @@ def test_names_the_plugin_uses_are_exported_by_the_package():
         assert f"from .{star_module} import *" in source, star_module
     for name in ("log_info", "log_warn", "log_error", "log_debug"):
         assert name in source
+
+
+#: Shortest string constant (whitespace-normalized, with at least one space) treated as prose that could be copied.
+MIN_COPIED_TEXT = 24
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _texts(path):
+    """The string constants of a Python file that read like prose, whitespace-normalized."""
+    with open(path, encoding="utf-8") as handle:
+        tree = ast.parse(handle.read())
+    texts = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = " ".join(node.value.split())
+            if len(text) >= MIN_COPIED_TEXT and " " in text:
+                texts.append(text)
+    return texts
+
+
+def test_no_text_is_copied_from_the_real_api():
+    """The plugin and the stand-in share names and signatures with the real API, never its messages or docs."""
+    corpus = []
+    for folder, _, names in os.walk(API):
+        for name in sorted(names):
+            if name.endswith(".py"):
+                with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as handle:
+                    corpus.append(" ".join(handle.read().split()))
+    real = "\n".join(corpus)
+    ours = [os.path.join(ROOT, "tests", "fake_binaryninja", "binaryninja", "__init__.py")]
+    for folder, _, names in os.walk(os.path.join(ROOT, "byte_atlas")):
+        ours.extend(os.path.join(folder, name) for name in sorted(names) if name.endswith(".py"))
+    copied = [(os.path.relpath(path, ROOT), text) for path in ours for text in _texts(path) if text in real]
+    assert not copied, f"text found verbatim in the Binary Ninja API sources: {copied}"

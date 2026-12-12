@@ -70,7 +70,7 @@ from .colormap import (
     value_to_rgb,
 )
 from .digraph import PAIR_COUNT, PairCounter, top_pairs
-from .entropy import CLASS_COUNT, CLASS_TABLE, MAX_WINDOW, relative_entropy, window_entropies
+from .entropy import CLASS_COUNT, CLASS_TABLE, MAX_WINDOW, expected_random_entropy, relative_entropy, window_entropies
 from .errors import InputError
 from .hilbert import curve, raster_indices
 from .png_writer import write_png_rgb
@@ -259,8 +259,8 @@ def _windows(layout: Layout, mode: str, window: int, sample: int) -> Tuple[List[
     return starts, ends, 0
 
 
-def _class_swatch(piece: bytes, blend: bool, cache: Dict[Tuple[int, ...], bytes]) -> bytes:
-    counts = tuple(piece.count(key) for key in _CLASS_KEYS)
+def _swatch_for_counts(counts: Tuple[int, ...], blend: bool, cache: Dict[Tuple[int, ...], bytes]) -> bytes:
+    """Colour of a pixel whose bytes fall into the classes ``counts`` (memoised in ``cache``)."""
     swatch = cache.get(counts)
     if swatch is None:
         if blend:
@@ -273,6 +273,11 @@ def _class_swatch(piece: bytes, blend: bool, cache: Dict[Tuple[int, ...], bytes]
             swatch = _CLASS_SWATCHES[best]
         cache[counts] = swatch
     return swatch
+
+
+def _class_swatch(piece: bytes, blend: bool, cache: Dict[Tuple[int, ...], bytes]) -> bytes:
+    """Colour of a pixel from its class bytes (``piece`` already translated with CLASS_TABLE)."""
+    return _swatch_for_counts(tuple(piece.count(key) for key in _CLASS_KEYS), blend, cache)
 
 
 def _compute(
@@ -293,11 +298,32 @@ def _compute(
     swatches: List[bytes] = []
     entropy_cache: Dict[float, bytes] = {}
     class_cache: Dict[Tuple[int, ...], bytes] = {}
+    # what random data scores in a window of this width, computed once per map
+    expected = expected_random_entropy(width) if mode == "entropy" else 0.0
     bytes_read = 0
     # samples are only read together when the gap between them is no longer than a
     # sample, so a sampled map reads at most about twice its budget
     gap = sample if sample else MAX_GAP
     for first, stop, low, high in window_groups(starts, ends, max_span=DEFAULT_CHUNK, max_gap=gap):
+        if mode != "entropy" and high - low > DEFAULT_CHUNK:
+            # A group longer than DEFAULT_CHUNK is a single window (stop == first + 1): stream it
+            # in DEFAULT_CHUNK pieces instead of reading and processing it in one piece.
+            total = 0
+            counts = [0] * CLASS_COUNT
+            for offset, piece in read_chunks(read, low, high - low, DEFAULT_CHUNK):
+                if mode == "class":
+                    classes = piece.translate(CLASS_TABLE)
+                    for cls in range(CLASS_COUNT):
+                        counts[cls] += classes.count(_CLASS_KEYS[cls])
+                else:
+                    total += sum(piece)
+                tick(progress, offset + len(piece) - origin, planned)
+            if mode == "class":
+                swatches.append(_swatch_for_counts(tuple(counts), blend, class_cache))
+            else:
+                swatches.append(_VALUE_SWATCHES[total // (high - low)])
+            bytes_read += high - low
+            continue
         buf = read_exact(read, low, high - low)
         bytes_read += high - low
         if mode == "entropy":
@@ -305,7 +331,7 @@ def _compute(
             for value in values:
                 swatch = entropy_cache.get(value)
                 if swatch is None:
-                    swatch = bytes(entropy_to_rgb(relative_entropy(value, width)))
+                    swatch = bytes(entropy_to_rgb(relative_entropy(value, width, expected=expected)))
                     entropy_cache[value] = swatch
                 swatches.append(swatch)
         elif mode == "class":

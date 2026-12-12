@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import random
 import zlib
+from collections import Counter
 
 import pytest
 from _support import random_bytes, seeded
@@ -34,6 +35,35 @@ def test_chi_square_known_answers():
                                  (127, 160.0), (127, 400.0)])
 def test_upper_gamma_matches_the_closed_form(k, x):
     assert statistics.upper_gamma_q(k, x) == pytest.approx(_q_integer(k, x), rel=1e-9, abs=1e-300)
+
+
+def _q_half(k, x):
+    """Q(k + 1/2, x) from Q(1/2, x) = erfc(sqrt(x)) and Q(a + 1, x) = Q(a, x) + x**a exp(-x) / Gamma(a + 1)."""
+    return math.erfc(math.sqrt(x)) + sum(math.exp((i + 0.5) * math.log(x) - x - math.lgamma(i + 1.5))
+                                         for i in range(k))
+
+
+@pytest.mark.parametrize("k,x", [(0, 0.3), (0, 9.0), (2, 1.0), (2, 12.0), (127, 60.0), (127, 127.5), (127, 128.5),
+                                 (127, 150.0), (127, 300.0)])
+def test_upper_gamma_matches_the_half_integer_closed_form(k, x):
+    # a = 127.5 is what the 255-degree chi-square test of a byte histogram uses
+    assert statistics.upper_gamma_q(k + 0.5, x) == pytest.approx(_q_half(k, x), rel=1e-9, abs=1e-300)
+
+
+def test_upper_gamma_is_continuous_where_the_method_changes():
+    for a in (0.5, 3.0, 127.5, 1000.0):
+        below, above = statistics.upper_gamma_q(a, a + 1.0 - 1e-9), statistics.upper_gamma_q(a, a + 1.0)
+        assert below == pytest.approx(above, rel=1e-6)
+
+
+def test_continued_fraction_survives_a_zero_denominator_and_the_iteration_cap(monkeypatch):
+    # x = a - 1 makes the second convergent's denominator exactly 0; the fraction still converges, to
+    # Q(3, 2) = 5 / e**2.  (upper_gamma_q itself only uses the fraction for x >= a + 1.)
+    assert statistics._upper_fraction(3.0, 2.0) == pytest.approx(5 * math.exp(-2.0), rel=1e-12)
+    monkeypatch.setattr(statistics, "_MAX_ITERATIONS", 2)
+    assert math.isfinite(statistics._upper_fraction(127.5, 128.5))  # stops at the cap instead of looping on
+    assert 0.0 <= statistics.upper_gamma_q(127.5, 128.5) <= 1.0
+    assert 0.0 <= statistics.upper_gamma_q(127.5, 100.0) <= 1.0
 
 
 def test_upper_gamma_edges_and_errors():
@@ -118,6 +148,29 @@ def test_pieces_continue_or_stand_alone():
     assert separate.correlation() == pytest.approx(-1.0)
     empty = statistics.ByteStatistics().result()
     assert (empty.size, empty.chi_square, empty.p_value, empty.verdict) == (0, 0.0, 1.0, "too short to tell")
+
+
+def test_histogram_is_tallied_in_bounded_slices(monkeypatch):
+    # no single Counter.update call may cover more than _HISTOGRAM_SLICE bytes (a long C call holds the GIL)
+    sizes = []
+
+    class RecordingCounter(Counter):
+        def update(self, iterable=None, /, **kwds):
+            if iterable is not None:
+                sizes.append(len(iterable))
+            super().update(iterable, **kwds)
+
+    monkeypatch.setattr(statistics, "Counter", RecordingCounter)
+    monkeypatch.setattr(statistics, "_HISTOGRAM_SLICE", 1000)
+    data = random_bytes(seeded(12), 25001)
+    stats = statistics.ByteStatistics()
+    stats.add(data[:12345])
+    stats.add(data[12345:12345])
+    stats.add(data[12345:], continues=False)
+    assert sizes and max(sizes) <= 1000 and len(sizes) > 2
+    expected = Counter(data)
+    assert stats.histogram() == [expected.get(value, 0) for value in range(256)]
+    assert stats.size == len(data)
 
 
 def test_long_stretches_are_sampled_and_progress_is_reported():

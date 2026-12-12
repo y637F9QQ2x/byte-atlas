@@ -12,6 +12,7 @@ keeping every later offset aligned when some bytes cannot be read.
 from __future__ import annotations
 
 import bisect
+import heapq
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple
 
@@ -29,7 +30,8 @@ __all__ = [
     "format_range",
 ]
 
-#: Most spans one source may have (sections and segments of very large views are merged beyond it).
+#: Most spans one source may have (:class:`SourceMap` refuses more; the plugin first falls back from
+#: sections to segments, then joins runs of contiguous segments, to stay within it).
 MAX_SPANS = 1 << 14
 MAX_ADDRESS = (1 << 64) - 1
 
@@ -186,8 +188,10 @@ def split_by_labels(
     """Cut ``[start, end)`` wherever a label range (a section) begins or ends.
 
     Each piece is named after the label covering it (the one that starts
-    first, then by name, when labels overlap) or ``fallback`` when none does.
-    Returns ``(start, end, name)`` pieces in order.
+    first, then ends first, then by name, when labels overlap) or
+    ``fallback`` when none does.  Returns ``(start, end, name)`` pieces in
+    order.  The pieces are found in one sweep over the cuts, so many labels
+    cost ``O(n log n)``, not ``O(n^2)``.
     """
     low = as_int(start, "start", 0)
     high = as_int(end, "end", low)
@@ -200,12 +204,17 @@ def split_by_labels(
     )
     cuts = sorted({low, high, *(a for a, _, _ in usable), *(b for _, b, _ in usable)})
     pieces: List[Tuple[int, int, str]] = []
+    # labels that started at or before the current cut, smallest (start, end, name) first; labels that
+    # ended are dropped once they reach the top, so the top is the smallest label covering ``left``
+    active: List[Tuple[int, int, str]] = []
+    waiting = 0
     for left, right in zip(cuts, cuts[1:]):
-        name = fallback
-        for a, b, label in usable:
-            if a <= left < b:
-                name = label
-                break
+        while waiting < len(usable) and usable[waiting][0] <= left:
+            heapq.heappush(active, usable[waiting])
+            waiting += 1
+        while active and active[0][1] <= left:
+            heapq.heappop(active)
+        name = active[0][2] if active else fallback
         if pieces and pieces[-1][2] == name and pieces[-1][1] == left:
             pieces[-1] = (pieces[-1][0], right, name)
         else:

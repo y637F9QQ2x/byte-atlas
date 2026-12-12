@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
+import stat
 
 import pytest
 from _support import random_bytes, seeded
@@ -52,12 +54,54 @@ def _forget_images():
 
 
 def test_every_setting_registers_cleanly(plugin, bn):
-    assert bn.Settings.groups == {"byteatlas": "Byte Atlas"}
+    assert bn.Settings.groups == {"byte_atlas": "Byte Atlas"}
+    assert plugin.GROUP == "byte_atlas" and plugin.LEGACY_GROUP == "byteatlas"
     assert set(bn.Settings.schema) == {key for key, _ in plugin.SETTINGS}
     assert bn.Settings.rejected == []
     for key, properties in plugin.SETTINGS:
-        assert key.startswith("byteatlas.")
+        assert key.startswith("byte_atlas.")
         assert json.loads(json.dumps(properties)) == bn.Settings.schema[key]
+
+
+def test_every_setting_names_its_1_0_0_key_as_an_alias(plugin):
+    expected = {
+        f"byte_atlas.{name}": f"byteatlas.{name}"
+        for name in ("hilbertOrder", "entropyWindow", "source", "maxBytes", "includeUnbacked", "drawBoundaries",
+                     "classBlend", "saveImages", "regionBlockSize", "regionThreshold", "regionMergeGap",
+                     "regionLimit", "annotateTags")
+    }
+    assert dict(plugin.LEGACY_KEYS) == expected
+    assert {key: properties["aliases"] for key, properties in plugin.SETTINGS} == {
+        key: [old] for key, old in expected.items()
+    }
+    with pytest.raises(TypeError):
+        plugin.LEGACY_KEYS["byte_atlas.source"] = "x"
+
+
+def test_settings_saved_by_byte_atlas_1_0_0_carry_over(plugin, bn):
+    # A settings store written by 1.0.0 holds the old keys only.
+    old = {"byteatlas.hilbertOrder": 6, "byteatlas.entropyWindow": 512, "byteatlas.source": "view",
+           "byteatlas.maxBytes": 1 << 20, "byteatlas.saveImages": True, "byteatlas.regionBlockSize": 4096,
+           "byteatlas.regionThreshold": 6.5, "byteatlas.regionLimit": 50, "byteatlas.regionMergeGap": 3,
+           "byteatlas.annotateTags": False, "byteatlas.includeUnbacked": True, "byteatlas.drawBoundaries": False,
+           "byteatlas.classBlend": True}
+    assert set(old) == set(plugin.LEGACY_KEYS.values())
+    assert all(bn.Settings().contains(key) for key in old)  # each old key is an alias of a registered setting
+    bn.Settings.values.update(old)
+    expected = plugin.Config(6, 512, "view", 1 << 20, True, 4096, 6.5, 50, 3, False, True, False, True)
+    assert plugin.load_config() == expected
+    # full registration, then a second one (another import of the plugin), changes nothing
+    assert plugin.register() is True
+    assert plugin.register() is False
+    assert bn.Settings.rejected == []
+    assert plugin.load_config() == expected
+    # a value saved under the new key takes precedence over the old one
+    _set(bn, "byte_atlas.hilbertOrder", 4)
+    _set(bn, "byte_atlas.source", "file")
+    assert (plugin.load_config().order, plugin.load_config().source) == (4, "file")
+    # out-of-range old values are clamped like new ones
+    bn.Settings.values["byteatlas.regionLimit"] = -5
+    assert plugin.load_config().region_limit == 1
 
 
 def test_defaults_match_the_config_defaults(plugin):
@@ -71,22 +115,22 @@ def test_defaults_match_the_config_defaults(plugin):
 
 
 def test_custom_settings_are_read(plugin, bn):
-    for key, value in (("byteatlas.hilbertOrder", 4), ("byteatlas.entropyWindow", 64), ("byteatlas.source", "view"),
-                       ("byteatlas.maxBytes", 8192), ("byteatlas.saveImages", True), ("byteatlas.regionBlockSize", 256),
-                       ("byteatlas.regionThreshold", 6.25), ("byteatlas.regionLimit", 3)):
+    for key, value in (("byte_atlas.hilbertOrder", 4), ("byte_atlas.entropyWindow", 64), ("byte_atlas.source", "view"),
+                       ("byte_atlas.maxBytes", 8192), ("byte_atlas.saveImages", True), ("byte_atlas.regionBlockSize", 256),
+                       ("byte_atlas.regionThreshold", 6.25), ("byte_atlas.regionLimit", 3)):
         _set(bn, key, value)
     assert plugin.load_config() == plugin.Config(4, 64, "view", 8192, True, 256, 6.25, 3)
-    for key, value in (("byteatlas.regionMergeGap", 2), ("byteatlas.annotateTags", False),
-                       ("byteatlas.includeUnbacked", True), ("byteatlas.drawBoundaries", False),
-                       ("byteatlas.classBlend", True)):
+    for key, value in (("byte_atlas.regionMergeGap", 2), ("byte_atlas.annotateTags", False),
+                       ("byte_atlas.includeUnbacked", True), ("byte_atlas.drawBoundaries", False),
+                       ("byte_atlas.classBlend", True)):
         _set(bn, key, value)
     assert plugin.load_config() == plugin.Config(4, 64, "view", 8192, True, 256, 6.25, 3, 2, False, True, False, True)
 
 
 def test_out_of_range_settings_are_clamped(plugin, bn):
-    for key, value in (("byteatlas.hilbertOrder", 99), ("byteatlas.entropyWindow", 1), ("byteatlas.maxBytes", 0),
-                       ("byteatlas.regionThreshold", 9.5), ("byteatlas.regionLimit", -4), ("byteatlas.source", "disk"),
-                       ("byteatlas.regionMergeGap", 1000)):
+    for key, value in (("byte_atlas.hilbertOrder", 99), ("byte_atlas.entropyWindow", 1), ("byte_atlas.maxBytes", 0),
+                       ("byte_atlas.regionThreshold", 9.5), ("byte_atlas.regionLimit", -4), ("byte_atlas.source", "disk"),
+                       ("byte_atlas.regionMergeGap", 1000)):
         _set(bn, key, value)
     config = plugin.load_config()
     assert (config.order, config.window, config.max_bytes) == (10, 16, 4096)
@@ -95,7 +139,7 @@ def test_out_of_range_settings_are_clamped(plugin, bn):
 
 
 def test_broken_settings_fall_back_to_defaults(plugin, bn, monkeypatch):
-    bn.Settings.values["byteatlas.hilbertOrder"] = float("nan")
+    bn.Settings.values["byte_atlas.hilbertOrder"] = float("nan")
 
     def explode(self, key, resource=None):
         raise RuntimeError("settings backend unavailable")
@@ -116,9 +160,9 @@ def test_unregistered_settings_give_defaults(bn):
 
 def test_settings_descriptions_explain_the_relative_threshold(plugin):
     properties = dict(plugin.SETTINGS)
-    threshold = properties["byteatlas.regionThreshold"]["description"]
+    threshold = properties["byte_atlas.regionThreshold"]["description"]
     assert "random data scores 8.0 at any block size" in threshold and "7.2 in 256-byte blocks" in threshold
-    assert "samples" in properties["byteatlas.maxBytes"]["description"]
+    assert "samples" in properties["byte_atlas.maxBytes"]["description"]
 
 
 # -- Hilbert maps ---------------------------------------------------------------
@@ -126,7 +170,7 @@ def test_settings_descriptions_explain_the_relative_threshold(plugin):
 
 @pytest.mark.parametrize("mode", renderer.MODES)
 def test_hilbert_map_of_the_file(plugin, bn, mode):
-    _set(bn, "byteatlas.hilbertOrder", 5)
+    _set(bn, "byte_atlas.hilbertOrder", 5)
     bv = _view(bn, raw=b"MZ" + random_bytes(seeded(1), 2000))
     job = plugin.render_hilbert_map(bv, mode)
     assert job.outcome == "done" and job.finished
@@ -146,7 +190,7 @@ def test_hilbert_map_of_the_file(plugin, bn, mode):
 
 
 def test_hilbert_map_tiles_link_to_mapped_addresses(plugin, bn):
-    _set(bn, "byteatlas.hilbertOrder", 4)
+    _set(bn, "byte_atlas.hilbertOrder", 4)
     raw = bytes(0x100) + random_bytes(seeded(3), 0x700)
     bv = bn.BinaryView(segments=[(0x401000, raw[0x100:], 0x100)], raw=raw, filename="pe.exe",
                        sections=[bn.Section(".text", 0x401000, 0x700)])
@@ -161,8 +205,8 @@ def test_hilbert_map_tiles_link_to_mapped_addresses(plugin, bn):
 
 
 def test_hilbert_map_of_the_mapped_view(plugin, bn):
-    _set(bn, "byteatlas.hilbertOrder", 4)
-    _set(bn, "byteatlas.source", "view")
+    _set(bn, "byte_atlas.hilbertOrder", 4)
+    _set(bn, "byte_atlas.source", "view")
     bv = bn.BinaryView(segments=[(0x2000, b"B" * 100), (0x1000, b"\x00" * 100)], filename="fw.bin", raw=b"ignored")
     job = plugin.render_hilbert_map(bv, "class")
     assert job.outcome == "done"
@@ -174,12 +218,12 @@ def test_hilbert_map_of_the_mapped_view(plugin, bn):
 
 
 def test_zero_fill_is_drawn_in_its_own_colour_when_included(plugin, bn):
-    _set(bn, "byteatlas.hilbertOrder", 4)
-    _set(bn, "byteatlas.source", "view")
+    _set(bn, "byte_atlas.hilbertOrder", 4)
+    _set(bn, "byte_atlas.source", "view")
     bv = bn.BinaryView(segments=[(0x1000, b"\x41" * 64, 0, 256)], raw=b"\x41" * 64)
     plugin.render_hilbert_map(bv, "class")
     assert "zero-fill memory" in bv.reports[0][3] and "64 bytes" in bv.reports[0][3]
-    _set(bn, "byteatlas.includeUnbacked", True)
+    _set(bn, "byte_atlas.includeUnbacked", True)
     plugin.render_hilbert_map(bv, "class")
     image = png_reader.read_png(plugin.last_image(bv).png)
     x, y = hilbert.d2xy(16, 200)
@@ -188,7 +232,7 @@ def test_zero_fill_is_drawn_in_its_own_colour_when_included(plugin, bn):
 
 
 def test_hilbert_map_of_a_selection(plugin, bn):
-    _set(bn, "byteatlas.hilbertOrder", 3)
+    _set(bn, "byte_atlas.hilbertOrder", 3)
     bv = _view(bn, raw=b"raw")
     job = plugin._selection_value(bv, 0x400010, 0x40)
     assert job.outcome == "done"
@@ -200,7 +244,7 @@ def test_hilbert_map_of_a_selection(plugin, bn):
 
 
 def test_selection_across_a_gap_keeps_both_sides(plugin, bn):
-    _set(bn, "byteatlas.hilbertOrder", 3)
+    _set(bn, "byte_atlas.hilbertOrder", 3)
     bv = bn.BinaryView(segments=[(0x1000, b"a" * 16), (0x3000, b"b" * 16)], filename="gap.bin")
     plugin._selection_class(bv, 0x1008, 0x2010)
     text = bv.reports[0][3]
@@ -208,8 +252,8 @@ def test_selection_across_a_gap_keeps_both_sides(plugin, bn):
 
 
 def test_large_sources_are_sampled_across_their_whole_length(plugin, bn):
-    _set(bn, "byteatlas.hilbertOrder", 3)
-    _set(bn, "byteatlas.maxBytes", 4096)
+    _set(bn, "byte_atlas.hilbertOrder", 3)
+    _set(bn, "byte_atlas.maxBytes", 4096)
     raw = bytes(6000) + random_bytes(seeded(2), 6000)
     bv = _view(bn, raw=raw)
     plugin.render_hilbert_map(bv, "class")
@@ -219,7 +263,7 @@ def test_large_sources_are_sampled_across_their_whole_length(plugin, bn):
     # 188 bytes per pixel: a 256-byte entropy sample would hold whole chunks, so the entropy map reads them all
     plugin.render_hilbert_map(bv, "entropy")
     text = bv.reports[1][3]
-    assert "more than byteatlas.maxBytes (4,096), but samples that fit it would have been shorter" in text
+    assert "more than byte_atlas.maxBytes (4,096), but samples that fit it would have been shorter" in text
     assert re.search(r"^Bytes read +12,000 bytes \(11\.7 KiB\) \(every byte\)$", text, re.M)
     assert re.search(r"^Entropy window +256 bytes$", text, re.M)
     image = png_reader.read_png(plugin.last_image(bv).png)
@@ -230,8 +274,8 @@ def test_large_sources_are_sampled_across_their_whole_length(plugin, bn):
 
 
 def test_sampled_entropy_maps_keep_a_meaningful_window(plugin, bn):
-    _set(bn, "byteatlas.hilbertOrder", 3)
-    _set(bn, "byteatlas.maxBytes", 4096)
+    _set(bn, "byte_atlas.hilbertOrder", 3)
+    _set(bn, "byte_atlas.maxBytes", 4096)
     raw = (b"text " * 4000)[:9600] + random_bytes(seeded(4), 9600)  # 300 bytes per pixel
     bv = _view(bn, raw=raw)
     plugin.render_hilbert_map(bv, "entropy")
@@ -244,7 +288,7 @@ def test_sampled_entropy_maps_keep_a_meaningful_window(plugin, bn):
     image = png_reader.read_png(plugin.last_image(bv).png)
     assert image.pixel(*hilbert.d2xy(8, 0))[0] < 128  # ASCII text is not shown as random
     assert image.pixel(*hilbert.d2xy(8, 63))[0] > 200
-    _set(bn, "byteatlas.entropyWindow", 4096)
+    _set(bn, "byte_atlas.entropyWindow", 4096)
     plugin.render_hilbert_map(bv, "entropy")
     text = bv.reports[1][3]
     assert "Warning: the entropy window was shortened from the configured 4,096 bytes to 256 bytes" in text
@@ -261,7 +305,7 @@ def test_empty_source_is_reported_in_a_message_box(plugin, bn):
 
 
 def test_unreadable_bytes_are_noted(plugin, bn, monkeypatch):
-    _set(bn, "byteatlas.hilbertOrder", 3)
+    _set(bn, "byte_atlas.hilbertOrder", 3)
     bv = _view(bn, raw=b"x" * 100)
     monkeypatch.setattr(bv.file.raw, "read", lambda addr, length: b"x" * min(length, 60) if addr < 60 else b"")
     plugin.render_hilbert_map(bv, "value")
@@ -272,8 +316,8 @@ def test_unreadable_bytes_are_noted(plugin, bn, monkeypatch):
 
 
 def test_images_can_be_saved(plugin, bn, tmp_path):
-    _set(bn, "byteatlas.hilbertOrder", 4)
-    _set(bn, "byteatlas.saveImages", True)
+    _set(bn, "byte_atlas.hilbertOrder", 4)
+    _set(bn, "byte_atlas.saveImages", True)
     bv = _view(bn, raw=b"\x00\x01" * 300)
     bn.queue_response("save_filename", str(tmp_path / "entropy"))
     job = plugin.render_hilbert_map(bv, "entropy")
@@ -289,8 +333,8 @@ def test_images_can_be_saved(plugin, bn, tmp_path):
 
 
 def test_cancelled_or_failed_saves_still_show_the_report(plugin, bn, tmp_path):
-    _set(bn, "byteatlas.hilbertOrder", 3)
-    _set(bn, "byteatlas.saveImages", True)
+    _set(bn, "byte_atlas.hilbertOrder", 3)
+    _set(bn, "byte_atlas.saveImages", True)
     bv = _view(bn, raw=b"abc" * 50)
     bn.queue_response("save_filename", None)
     assert plugin.render_hilbert_map(bv, "value").outcome == "done"
@@ -308,6 +352,69 @@ def test_cancelled_or_failed_saves_still_show_the_report(plugin, bn, tmp_path):
     assert any(level == "error" and "could not save" in text for level, text, _ in bn.LOG)
     assert any(level == "warn" and "could not ask for a file name" in text for level, text, _ in bn.LOG)
     assert list(tmp_path.iterdir()) == []
+
+
+def _leftovers(directory):
+    return [name for name in os.listdir(directory) if name.startswith(".byte-atlas-")]
+
+
+def test_write_atomic_creates_and_replaces(plugin, tmp_path):
+    target = tmp_path / "image.png"
+    written = plugin._write_atomic(str(target), b"first")
+    assert written == str(target) and target.read_bytes() == b"first"
+    plugin._write_atomic(str(target), bytearray(b"second"))
+    assert target.read_bytes() == b"second"
+    assert not _leftovers(tmp_path)
+
+
+def test_write_atomic_relative_path(plugin, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    written = plugin._write_atomic("relative.png", b"data")
+    assert os.path.isabs(written) and (tmp_path / "relative.png").read_bytes() == b"data"
+
+
+def test_write_atomic_keeps_the_old_file_when_the_final_rename_fails(plugin, tmp_path, monkeypatch):
+    target = tmp_path / "image.png"
+    target.write_bytes(b"old")
+
+    def broken_replace(source, destination):
+        raise OSError("disk on fire")
+
+    monkeypatch.setattr(plugin.os, "replace", broken_replace)
+    with pytest.raises(OSError, match="disk on fire"):
+        plugin._write_atomic(str(target), b"new")
+    assert target.read_bytes() == b"old"
+    assert not _leftovers(tmp_path)
+
+
+def test_write_atomic_into_a_missing_directory(plugin, tmp_path):
+    with pytest.raises(OSError):
+        plugin._write_atomic(str(tmp_path / "missing" / "image.png"), b"x")
+
+
+@pytest.mark.parametrize("path,data", [("", b"x"), (None, b"x"), (5, b"x"), ("x.png", "text"), ("x.png", None)])
+def test_write_atomic_rejects_bad_arguments(plugin, path, data, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(InputError):
+        plugin._write_atomic(path, data)
+    assert not os.listdir(tmp_path)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_written_images_get_the_usual_permissions(plugin, tmp_path):
+    previous = os.umask(0o022)
+    try:
+        fresh = tmp_path / "new.png"
+        plugin._write_atomic(str(fresh), b"x")
+        assert stat.S_IMODE(os.stat(fresh).st_mode) == 0o666 & ~0o022  # as open() would create it, not 0600
+        shared = tmp_path / "shared.png"
+        shared.write_bytes(b"old")
+        os.chmod(shared, 0o664)
+        plugin._write_atomic(str(shared), b"new")
+        assert stat.S_IMODE(os.stat(shared).st_mode) == 0o664 and shared.read_bytes() == b"new"
+    finally:
+        os.umask(previous)
+    assert not _leftovers(tmp_path)
 
 
 def test_save_last_image(plugin, bn, tmp_path):
@@ -331,7 +438,7 @@ def test_save_last_image(plugin, bn, tmp_path):
 
 
 def test_remembered_images_are_bounded(plugin, bn):
-    _set(bn, "byteatlas.hilbertOrder", 1)
+    _set(bn, "byte_atlas.hilbertOrder", 1)
     views = [_view(bn, raw=b"ab") for _ in range(plugin.MAX_REMEMBERED + 3)]
     for bv in views:
         plugin.render_hilbert_map(bv, "value")
@@ -365,8 +472,8 @@ def test_byte_pair_map(plugin, bn):
 
 
 def test_locate_current_address_marks_its_pixel(plugin, bn):
-    _set(bn, "byteatlas.hilbertOrder", 5)
-    _set(bn, "byteatlas.source", "view")
+    _set(bn, "byte_atlas.hilbertOrder", 5)
+    _set(bn, "byte_atlas.source", "view")
     bv = _view(bn, size=1024)
     plugin.render_hilbert_map(bv, "class")
     job = plugin.locate_address(bv, 0x400000 + 300)
@@ -380,7 +487,7 @@ def test_locate_current_address_marks_its_pixel(plugin, bn):
 
 
 def test_locate_an_address_outside_the_source(plugin, bn):
-    _set(bn, "byteatlas.hilbertOrder", 3)
+    _set(bn, "byte_atlas.hilbertOrder", 3)
     bv = bn.BinaryView(segments=[(0x400000, b"q" * 64, 9999)], raw=b"r" * 64)  # no segment maps the file
     plugin.locate_address(bv, 0x400010)
     assert "Address 0x400010 is not part of file" in bv.reports[0][3]
@@ -389,8 +496,8 @@ def test_locate_an_address_outside_the_source(plugin, bn):
 
 
 def test_go_to_pixel(plugin, bn):
-    _set(bn, "byteatlas.hilbertOrder", 4)
-    _set(bn, "byteatlas.source", "view")
+    _set(bn, "byte_atlas.hilbertOrder", 4)
+    _set(bn, "byte_atlas.source", "view")
     bv = _view(bn, size=200)
     assert plugin._pixel_is_valid(bv) is False
     assert plugin.go_to_pixel(bv) is None
@@ -410,7 +517,7 @@ def test_go_to_pixel(plugin, bn):
 
 
 def test_go_to_pixel_rejects_bad_input(plugin, bn):
-    _set(bn, "byteatlas.hilbertOrder", 4)
+    _set(bn, "byte_atlas.hilbertOrder", 4)
     bv = bn.BinaryView(segments=[(0x400000, b"q" * 64, 9999)], raw=bytes(200))  # no segment maps the file
     plugin.render_hilbert_map(bv, "value")
     bn.queue_response("text_line", "nonsense")
@@ -447,7 +554,7 @@ def _packed_view(bn, overlay=b""):
 
 
 def test_region_report(plugin, bn):
-    _set(bn, "byteatlas.source", "view")
+    _set(bn, "byte_atlas.source", "view")
     bv = _packed_view(bn)
     job = plugin.show_high_entropy_regions(bv)
     assert job.outcome == "done"
@@ -494,7 +601,8 @@ def test_annotate_and_clear_commands(plugin, bn):
     assert "Comments: 1 added, 0 updated, 0 stale removed; 1 tagged \"High Entropy\"." in summary
     assert "Edit > Undo reverts this." in summary
     assert plugin._clear_is_valid(bv) is True
-    assert plugin.clear_region_annotations(bv) == 1
+    clear = plugin.clear_region_annotations(bv)
+    assert clear.outcome == "done" and clear.finished
     assert bv.comments == {} and bv.tags == {} and plugin._clear_is_valid(bv) is False
     assert _messages(bn)[-1] == "Removed Byte Atlas annotations from 1 address. Edit > Undo restores them."
 
@@ -503,30 +611,30 @@ def test_annotate_again_with_other_settings_replaces_stale_annotations(plugin, b
     rng = seeded(21)
     data = random_bytes(rng, 2048) + bytes(4096) + bytes(range(1, 65)) * 32 + bytes(4096)
     bv = bn.BinaryView(data, 0x1000, raw=data)
-    _set(bn, "byteatlas.regionThreshold", 5.0)
+    _set(bn, "byte_atlas.regionThreshold", 5.0)
     plugin.annotate_high_entropy_regions(bv)
     assert sorted(bv.comments) == [0x1000, 0x1000 + 6144]
-    _set(bn, "byteatlas.regionThreshold", 7.2)
+    _set(bn, "byte_atlas.regionThreshold", 7.2)
     plugin.annotate_high_entropy_regions(bv)
     assert sorted(bv.comments) == [0x1000]
     assert "Comments: 0 added, 0 updated, 1 stale removed" in _messages(bn)[-1]
-    _set(bn, "byteatlas.annotateTags", False)
+    _set(bn, "byte_atlas.annotateTags", False)
     plugin.annotate_high_entropy_regions(bv)
     assert "tagged" not in _messages(bn)[-1] and bv.tags == {}
 
 
 def test_annotate_reports_limits_unmapped_regions_and_unscanned_bytes(plugin, bn):
-    _set(bn, "byteatlas.regionLimit", 1)
+    _set(bn, "byte_atlas.regionLimit", 1)
     rng = seeded(4)
     data = b"".join(random_bytes(rng, 1024) + bytes(1024) for _ in range(3))
     bv = bn.BinaryView(data, 0x1000, raw=data + random_bytes(rng, 2048))
     plugin.annotate_high_entropy_regions(bv)
     assert len(bv.comments) == 1
-    assert "More regions exist than byteatlas.regionLimit (1) allows." in _messages(bn)[-1]
-    _set(bn, "byteatlas.regionLimit", 10)
+    assert "More regions exist than byte_atlas.regionLimit (1) allows." in _messages(bn)[-1]
+    _set(bn, "byte_atlas.regionLimit", 10)
     plugin.annotate_high_entropy_regions(bv)
     assert "1 region is in file bytes no segment maps and could not be annotated" in _messages(bn)[-1]
-    _set(bn, "byteatlas.source", "view")
+    _set(bn, "byte_atlas.source", "view")
     plugin.annotate_high_entropy_regions(bv)
     assert "2,048 file bytes outside every segment were not scanned." in _messages(bn)[-1]
 
@@ -538,21 +646,82 @@ def test_annotate_mentions_tag_errors(plugin, bn, monkeypatch):
     assert "Some tags could not be added" in _messages(bn)[-1]
 
 
+def test_annotate_and_clear_leave_a_newer_state_alone(plugin, bn):
+    bv = _packed_view(bn)
+    newer = json.dumps({"format": adapter.STATE_FORMAT, "version": adapter.STATE_VERSION + 1, "annotated": [1]})
+    bv.metadata[adapter.STATE_KEY] = newer
+    job = plugin.annotate_high_entropy_regions(bv)
+    assert job.outcome == "failed" and "written by a newer version of Byte Atlas" in job.error
+    assert "nothing was changed" in _messages(bn)[-1] and bn.MESSAGES[-1][2] == bn.MessageBoxIcon.ErrorIcon
+    clear = plugin.clear_region_annotations(bv)
+    assert clear.outcome == "failed"
+    assert _messages(bn)[-1].startswith("Could not clear the annotations: the Byte Atlas state of this view")
+    assert bv.metadata == {adapter.STATE_KEY: newer} and bv.comments == {} and bv.tags == {}
+
+
 def test_clear_failure_is_shown(plugin, bn, monkeypatch):
-    def broken(bv):
+    def broken(bv, **kwargs):
         raise RuntimeError("database locked")
 
     monkeypatch.setattr(adapter, "clear_annotations", broken)
-    assert plugin.clear_region_annotations(bn.BinaryView(b"x")) == 0
+    job = plugin.clear_region_annotations(bn.BinaryView(b"x"))
+    assert job.outcome == "failed" and job.finished
     assert any(level == "error" and "database locked" in text for level, text, _ in bn.LOG)
     assert bn.MESSAGES[-1][2] == bn.MessageBoxIcon.ErrorIcon
+    assert bn.MESSAGES[-1][1] == "Could not clear the annotations: database locked"
+
+
+def test_clear_annotations_runs_as_a_cancellable_job_that_reverts(plugin, bn):
+    rng = seeded(4)
+    data = b"".join(random_bytes(rng, 1024) + bytes(1024) for _ in range(3))
+    bv = bn.BinaryView(data, 0x1000, raw=data)
+    plugin.annotate_high_entropy_regions(bv)
+    comments, metadata = dict(bv.comments), dict(bv.metadata)
+    tags = {address: [tag.data for tag in found] for address, found in bv.tags.items()}
+    assert len(comments) == 3 and len(tags) == 3
+    bn.BackgroundTaskThread.auto_cancel_after = 1  # cancel at the first progress report: after one address
+    job = plugin.clear_region_annotations(bv)
+    assert job.outcome == "cancelled" and job.cancelled
+    assert bv.comments == comments and bv.metadata == metadata
+    assert {address: [tag.data for tag in found] for address, found in bv.tags.items()} == tags
+    assert plugin._clear_is_valid(bv) is True and not plugin._BUSY
+    bn.BackgroundTaskThread.auto_cancel_after = None
+    assert plugin.clear_region_annotations(bv).outcome == "done" and bv.comments == {}
+
+
+def test_annotate_and_clear_never_overlap_on_one_view(plugin, bn, monkeypatch):
+    bv = _packed_view(bn)
+    inner = []
+    original = adapter.annotate_regions
+
+    def second_click(view, entries, **kwargs):
+        # another Annotate (and a Clear) started while this one is still running
+        inner.append(plugin.annotate_high_entropy_regions(view))
+        inner.append(plugin.clear_region_annotations(view))
+        return original(view, entries, **kwargs)
+
+    monkeypatch.setattr(adapter, "annotate_regions", second_click)
+    job = plugin.annotate_high_entropy_regions(bv)
+    assert job.outcome == "done"
+    assert [other.outcome for other in inner] == ["busy", "busy"]
+    assert _messages(bn).count(plugin._BUSY_TEXT) == 2
+    assert [len(tags) for tags in bv.tags.values()] == [1]  # exactly one tag at the region start
+    assert not plugin._BUSY  # released afterwards
+    monkeypatch.setattr(adapter, "annotate_regions", original)
+    assert plugin.annotate_high_entropy_regions(bv).outcome == "done"  # a third run works
+    assert [len(tags) for tags in bv.tags.values()] == [1]
+    assert plugin._claim(bv) is True  # a job of another view (or a stuck one) holds the key
+    assert plugin.clear_region_annotations(bv).outcome == "busy" and bv.comments
+    plugin._release(bv)
+    assert plugin.clear_region_annotations(bv).outcome == "done" and bv.comments == {}
+    assert not plugin._BUSY
 
 
 # -- background jobs --------------------------------------------------------------
 
 
 def test_jobs_can_be_cancelled(plugin, bn):
-    _set(bn, "byteatlas.hilbertOrder", 9)
+    _set(bn, "byte_atlas.hilbertOrder", 9)
     bn.BackgroundTaskThread.auto_cancel_after = 1
     bv = _view(bn, raw=random_bytes(seeded(5), 600000))
     job = plugin.render_hilbert_map(bv, "entropy")
@@ -618,7 +787,7 @@ def test_command_table(plugin):
     assert all(description and description[0].isupper() for _, _, description, _, _ in plugin.COMMANDS)
     whole_view = [description for kind, name, description, _, _ in plugin.COMMANDS
                   if kind == "view" and ("Hilbert Map\\" in name and "Pixel" not in name or "Byte-Pair" in name)]
-    assert len(whole_view) == 4 and all("byteatlas.source" in description for description in whole_view)
+    assert len(whole_view) == 4 and all("byte_atlas.source" in description for description in whole_view)
     assert not any("of the file" in description for _, _, description, _, _ in plugin.COMMANDS)
 
 
@@ -638,13 +807,15 @@ def test_validity_checks(plugin, bn):
 
 
 def test_every_command_runs_end_to_end(plugin, bn, tmp_path):
-    _set(bn, "byteatlas.hilbertOrder", 4)
+    _set(bn, "byte_atlas.hilbertOrder", 4)
     for kind, name, _, action, is_valid in plugin.COMMANDS:
         bv = _packed_view(bn)
         if name.endswith("Clear Annotations"):
             plugin.annotate_high_entropy_regions(bv)
             assert is_valid(bv)
-            assert action(bv) == 1
+            job = action(bv)
+            assert job.outcome == "done" and bv.comments == {} and not is_valid(bv)
+            assert _messages(bn)[-1].startswith("Removed Byte Atlas annotations from 1 address.")
             continue
         if name.endswith("Go to Pixel..."):
             plugin.render_hilbert_map(bv, "entropy")

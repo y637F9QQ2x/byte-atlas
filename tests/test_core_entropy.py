@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import math
 import random
 
@@ -9,15 +10,15 @@ from _support import naive_entropy, random_bytes, seeded
 from byte_atlas.core import entropy
 from byte_atlas.core.errors import Cancelled, InputError
 
-# Rosetta Code, task "Entropy": the Shannon entropy of the string "1223334444"
-# is 1.8464393446710154 bits per symbol.
-ROSETTA_INPUT = b"1223334444"
-ROSETTA_ENTROPY = 1.8464393446710154
+# Four symbols seen 1, 2, 3 and 4 times out of 10: by the definition H = -sum(p * log2(p)) the entropy is
+# about 1.8464 bits per symbol.
+KNOWN_INPUT = b"wxxyyyzzzz"
+KNOWN_ENTROPY = -sum(p * math.log2(p) for p in (0.1, 0.2, 0.3, 0.4))
 
 
-def test_rosetta_code_known_answer():
-    assert entropy.shannon_entropy(ROSETTA_INPUT) == pytest.approx(ROSETTA_ENTROPY, abs=1e-13)
-    assert entropy.sliding_entropy(ROSETTA_INPUT, window=10) == [pytest.approx(ROSETTA_ENTROPY, abs=1e-13)]
+def test_known_answer_from_the_definition():
+    assert entropy.shannon_entropy(KNOWN_INPUT) == pytest.approx(KNOWN_ENTROPY, abs=1e-13)
+    assert entropy.sliding_entropy(KNOWN_INPUT, window=10) == [pytest.approx(KNOWN_ENTROPY, abs=1e-13)]
 
 
 @pytest.mark.parametrize("bits", range(0, 9))
@@ -325,3 +326,37 @@ def test_relative_entropy_removes_the_window_size_bias():
     assert entropy.relative_entropy(1.0, 1) == 0.0
     with pytest.raises(InputError):
         entropy.relative_entropy("7", 256)
+
+
+def _reference(chunk):
+    """Entropy of ``chunk`` from one whole-chunk collections.Counter (the computation before slicing)."""
+    return entropy._histogram_entropy(collections.Counter(chunk).values(), len(chunk), entropy._FixedLog())
+
+
+def test_histograms_are_counted_in_bounded_slices(monkeypatch):
+    # no single Counter call may tally more than _COUNT_SLICE bytes (a long C call holds the GIL)
+    sizes = []
+
+    class RecordingCounter(collections.Counter):
+        def update(self, iterable=None, /, **kwds):
+            if iterable is not None:
+                sizes.append(len(iterable))
+            super().update(iterable, **kwds)
+
+    monkeypatch.setattr(entropy, "Counter", RecordingCounter)
+    monkeypatch.setattr(entropy, "_COUNT_SLICE", 4096)
+    rng = seeded(40)
+    data = random_bytes(rng, 60000) + bytes(30000) + bytes(range(256)) * 200 + random_bytes(rng, 7)
+    width = 50000  # about 13 slices per recount
+    starts = [0, 1, 7, 20000, 40001, 40011, len(data) - width]
+    values = entropy.window_entropies(data, starts, width)
+    assert sizes and max(sizes) <= 4096 and len(sizes) > 13
+    assert values == [_reference(data[start:start + width]) for start in starts]  # bit-identical, not approx
+    sizes.clear()
+    assert entropy.shannon_entropy(data) == _reference(data)
+    assert sizes and max(sizes) <= 4096
+    sizes.clear()
+    blocks = entropy.block_entropy(data, 10000)
+    assert sizes and max(sizes) <= 4096
+    assert blocks == [_reference(data[low:low + 10000]) for low in range(0, len(data), 10000)]
+    assert entropy.shannon_entropy(b"") == 0.0 and entropy.block_entropy(b"", 16) == []

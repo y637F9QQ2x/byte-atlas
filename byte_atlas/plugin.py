@@ -2,26 +2,33 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
+import os
+import secrets
+import shutil
 import threading
 import traceback
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from types import MappingProxyType
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import binaryninja
 
 from . import bn_adapter as adapter
 from .core import fileio, navigation, profile, regions, renderer, report, statistics
 from .core.entropy import expected_random_entropy
-from .core.errors import ByteAtlasError, Cancelled
+from .core.errors import ByteAtlasError, Cancelled, InputError
 from .core.renderer import Layout
 from .core.sources import SourceMap, format_range
-from .core.validation import subrange, tick
+from .core.validation import as_bytes, subrange, tick
 
 __all__ = [
     "GROUP",
+    "LEGACY_GROUP",
+    "LEGACY_KEYS",
     "SETTINGS",
     "COMMANDS",
     "Config",
@@ -40,16 +47,20 @@ __all__ = [
 
 _REGISTERED = False
 
-GROUP = "byteatlas"
+GROUP = "byte_atlas"
 GROUP_TITLE = "Byte Atlas"
+#: The settings group of Byte Atlas 1.0.0, whose keys were ``byteatlas.<name>``.  Every
+#: setting lists its old key in Binary Ninja's ``aliases`` property (the schema field for
+#: deprecated keys of a renamed setting), so values saved under the old names carry over.
+LEGACY_GROUP = "byteatlas"
 DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 MESSAGE_TITLE = "Byte Atlas"
 #: Most views whose last image is remembered for Save Last Image As... and Go to Pixel...
 MAX_REMEMBERED = 16
 
-SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
+_SCHEMA: Tuple[Tuple[str, Dict[str, Any]], ...] = (
     (
-        "byteatlas.hilbertOrder",
+        "byte_atlas.hilbertOrder",
         {
             "title": "Hilbert map order",
             "type": "number",
@@ -60,7 +71,7 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         },
     ),
     (
-        "byteatlas.entropyWindow",
+        "byte_atlas.entropyWindow",
         {
             "title": "Entropy window",
             "type": "number",
@@ -73,7 +84,7 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         },
     ),
     (
-        "byteatlas.source",
+        "byte_atlas.source",
         {
             "title": "Data source",
             "type": "string",
@@ -87,7 +98,7 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         },
     ),
     (
-        "byteatlas.maxBytes",
+        "byte_atlas.maxBytes",
         {
             "title": "Maximum bytes read per map",
             "type": "number",
@@ -101,7 +112,7 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         },
     ),
     (
-        "byteatlas.includeUnbacked",
+        "byte_atlas.includeUnbacked",
         {
             "title": "Include zero-fill memory",
             "type": "boolean",
@@ -111,7 +122,7 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         },
     ),
     (
-        "byteatlas.drawBoundaries",
+        "byte_atlas.drawBoundaries",
         {
             "title": "Outline sections and segments",
             "type": "boolean",
@@ -120,7 +131,7 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         },
     ),
     (
-        "byteatlas.classBlend",
+        "byte_atlas.classBlend",
         {
             "title": "Blend byte-class colours",
             "type": "boolean",
@@ -130,7 +141,7 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         },
     ),
     (
-        "byteatlas.saveImages",
+        "byte_atlas.saveImages",
         {
             "title": "Save images as PNG files",
             "type": "boolean",
@@ -140,7 +151,7 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         },
     ),
     (
-        "byteatlas.regionBlockSize",
+        "byte_atlas.regionBlockSize",
         {
             "title": "Region block size",
             "type": "number",
@@ -152,7 +163,7 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         },
     ),
     (
-        "byteatlas.regionThreshold",
+        "byte_atlas.regionThreshold",
         {
             "title": "Region entropy threshold",
             "type": "number",
@@ -166,7 +177,7 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         },
     ),
     (
-        "byteatlas.regionMergeGap",
+        "byte_atlas.regionMergeGap",
         {
             "title": "Region merge gap",
             "type": "number",
@@ -178,7 +189,7 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         },
     ),
     (
-        "byteatlas.regionLimit",
+        "byte_atlas.regionLimit",
         {
             "title": "Maximum regions",
             "type": "number",
@@ -189,7 +200,7 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         },
     ),
     (
-        "byteatlas.annotateTags",
+        "byte_atlas.annotateTags",
         {
             "title": "Tag annotated regions",
             "type": "boolean",
@@ -199,6 +210,19 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = (
         },
     ),
 )
+
+
+def _legacy_key(key: str) -> str:
+    """The 1.0.0 name of setting ``key`` (``byte_atlas.x`` -> ``byteatlas.x``)."""
+    return f"{LEGACY_GROUP}.{key[len(GROUP) + 1:]}"
+
+
+#: ``(key, properties)`` of every setting, as registered; each lists its 1.0.0 key under ``aliases``.
+SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = tuple(
+    (key, {**properties, "aliases": [_legacy_key(key)]}) for key, properties in _SCHEMA
+)
+#: New key -> the key Byte Atlas 1.0.0 used for the same setting.
+LEGACY_KEYS: Mapping[str, str] = MappingProxyType({key: _legacy_key(key) for key, _ in _SCHEMA})
 
 _PROPERTIES: Dict[str, Dict[str, Any]] = dict(SETTINGS)
 
@@ -252,26 +276,26 @@ def load_config(bv: Any = None) -> Config:
     settings = binaryninja.Settings()
     source = adapter.SOURCE_FILE
     try:
-        if settings.contains("byteatlas.source"):
-            source = settings.get_string("byteatlas.source", bv)
+        if settings.contains("byte_atlas.source"):
+            source = settings.get_string("byte_atlas.source", bv)
     except Exception:
         pass
     if source not in adapter.SOURCES:
         source = adapter.SOURCE_FILE
     return Config(
-        order=_number(settings, "byteatlas.hilbertOrder", bv, True),
-        window=_number(settings, "byteatlas.entropyWindow", bv, True),
+        order=_number(settings, "byte_atlas.hilbertOrder", bv, True),
+        window=_number(settings, "byte_atlas.entropyWindow", bv, True),
         source=source,
-        max_bytes=_number(settings, "byteatlas.maxBytes", bv, True),
-        save_images=_flag(settings, "byteatlas.saveImages", bv),
-        region_block=_number(settings, "byteatlas.regionBlockSize", bv, True),
-        region_threshold=_number(settings, "byteatlas.regionThreshold", bv, False),
-        region_limit=_number(settings, "byteatlas.regionLimit", bv, True),
-        region_merge_gap=_number(settings, "byteatlas.regionMergeGap", bv, True),
-        annotate_tags=_flag(settings, "byteatlas.annotateTags", bv),
-        include_unbacked=_flag(settings, "byteatlas.includeUnbacked", bv),
-        draw_boundaries=_flag(settings, "byteatlas.drawBoundaries", bv),
-        class_blend=_flag(settings, "byteatlas.classBlend", bv),
+        max_bytes=_number(settings, "byte_atlas.maxBytes", bv, True),
+        save_images=_flag(settings, "byte_atlas.saveImages", bv),
+        region_block=_number(settings, "byte_atlas.regionBlockSize", bv, True),
+        region_threshold=_number(settings, "byte_atlas.regionThreshold", bv, False),
+        region_limit=_number(settings, "byte_atlas.regionLimit", bv, True),
+        region_merge_gap=_number(settings, "byte_atlas.regionMergeGap", bv, True),
+        annotate_tags=_flag(settings, "byte_atlas.annotateTags", bv),
+        include_unbacked=_flag(settings, "byte_atlas.includeUnbacked", bv),
+        draw_boundaries=_flag(settings, "byte_atlas.drawBoundaries", bv),
+        class_blend=_flag(settings, "byte_atlas.classBlend", bv),
     )
 
 
@@ -368,6 +392,43 @@ def _start(label: str, work: Work) -> _Job:
     return job
 
 
+#: Views that an Annotate or Clear Annotations job is changing right now (keys from _view_key).
+#: It holds running jobs only, so it stays small.
+_BUSY: set = set()
+_BUSY_LOCK = threading.Lock()
+_BUSY_TEXT = "Byte Atlas is already annotating or clearing this view; try again when it finishes."
+
+
+def _claim(bv: Any) -> bool:
+    """Mark ``bv`` as being changed by a job; ``False`` when another job already is."""
+    key = _view_key(bv)
+    with _BUSY_LOCK:
+        if key in _BUSY:
+            return False
+        _BUSY.add(key)
+        return True
+
+
+def _release(bv: Any) -> None:
+    with _BUSY_LOCK:
+        _BUSY.discard(_view_key(bv))
+
+
+def _exclusive(bv: Any, work: Work) -> Work:
+    """``work``, run only while no other Annotate or Clear Annotations job changes ``bv`` (else "busy")."""
+
+    def run(progress: Callable[[int, int], bool]) -> Optional[str]:
+        if not _claim(bv):
+            adapter.notify(MESSAGE_TITLE, _BUSY_TEXT)
+            return "busy"
+        try:
+            return work(progress)
+        finally:
+            _release(bv)
+
+    return run
+
+
 # -- saving --------------------------------------------------------------------------------------
 
 
@@ -393,12 +454,54 @@ def _ask_save_path(bv: Any, kind: str) -> _SaveTarget:
     return _SaveTarget(fileio.with_extension(answer.strip(), ".png"))
 
 
+def _discard_temporary(path: str) -> None:
+    """Remove the temporary file that the failing :func:`_write_atomic` call itself just created.
+
+    This is the plugin's only file deletion, and the engineering-rules test
+    allows ``os.unlink`` nowhere else.  Its single caller passes the
+    ``.byte-atlas-<random>.tmp`` path it created with ``O_CREAT | O_EXCL``
+    moments before, so no other file (and never the user's target) can be
+    removed here.
+    """
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+
+
+def _write_atomic(path: Any, data: Any) -> str:
+    """Write ``data`` to ``path`` through a temporary file in the same directory.
+
+    The target either keeps its old content or receives the complete new
+    content, never a partial file.  The temporary file is created the way
+    ``open()`` creates files (mode 0o666 less the umask), and an existing
+    target's permission bits are carried over.  Returns the absolute path
+    written; ``OSError`` is propagated to the caller.
+    """
+    if not isinstance(path, str) or not path:
+        raise InputError("path must be a non-empty string")
+    payload = as_bytes(data)
+    target = os.path.abspath(path)
+    temporary = os.path.join(os.path.dirname(target), f".byte-atlas-{secrets.token_hex(8)}.tmp")
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        with contextlib.suppress(OSError):  # no target yet, or a file system without permission bits
+            shutil.copymode(target, temporary)
+        os.replace(temporary, target)
+    except BaseException:
+        _discard_temporary(temporary)
+        raise
+    return target
+
+
 def _save(target: _SaveTarget, png: bytes) -> str:
     """Write ``png`` and return the note for the report ("" when saving was not requested)."""
     if not target.path:
         return target.note
     try:
-        written = fileio.write_atomic(target.path, png)
+        written = _write_atomic(target.path, png)
     except (OSError, ByteAtlasError) as exc:
         adapter.log_error(f"could not save {target.path}: {exc}")
         return f"Not saved: could not write {target.path} ({exc})."
@@ -487,7 +590,7 @@ def render_digraph_map(bv: Any, selection: Optional[Tuple[int, int]] = None) -> 
                                              progress=progress)
         notes = list(source.notes)
         if result.sampled:
-            notes.append(f"The source holds {source.length:,} bytes, more than byteatlas.maxBytes "
+            notes.append(f"The source holds {source.length:,} bytes, more than byte_atlas.maxBytes "
                          f"({config.max_bytes:,}): pairs were counted in evenly spaced samples across the whole "
                          "source.")
         unreadable = source.unreadable_note()
@@ -605,7 +708,7 @@ def _coverage_notes(bv: Any, config: Config, source: adapter.Source, rows: List[
         outside = adapter.unmapped_file_bytes(bv)
         if outside:
             notes.append(f"{outside:,} bytes of the file are outside every segment (headers, overlays, appended "
-                         "data) and were not scanned; set byteatlas.source to \"file\" to include them.")
+                         "data) and were not scanned; set byte_atlas.source to \"file\" to include them.")
     else:
         unmapped = sum(1 for row in rows if row.address is None)
         if unmapped:
@@ -668,7 +771,7 @@ def annotate_high_entropy_regions(bv: Any) -> _Job:
             parts.append(f"{skipped:,} region{'s are' if skipped != 1 else ' is'} in file bytes no segment maps and "
                          "could not be annotated (see Show Report).")
         if scan.truncated:
-            parts.append(f"More regions exist than byteatlas.regionLimit ({config.region_limit:,}) allows.")
+            parts.append(f"More regions exist than byte_atlas.regionLimit ({config.region_limit:,}) allows.")
         if result.tag_errors:
             parts.append("Some tags could not be added (details in the log).")
         if source.kind == adapter.SOURCE_VIEW:
@@ -679,19 +782,25 @@ def annotate_high_entropy_regions(bv: Any) -> _Job:
         adapter.notify(MESSAGE_TITLE, " ".join(parts))
         return "done"
 
-    return _start("annotate high-entropy regions", work)
+    return _start("annotate high-entropy regions", _exclusive(bv, work))
 
 
-def clear_region_annotations(bv: Any) -> int:
-    """Remove the comment lines and tags added by Annotate; returns the number of addresses changed."""
-    try:
-        removed = adapter.clear_annotations(bv)
-    except Exception as exc:
-        adapter.notify(MESSAGE_TITLE, f"Could not clear the annotations: {exc}", error=True)
-        return 0
-    adapter.notify(MESSAGE_TITLE, f"Removed Byte Atlas annotations from {removed:,} address"
-                                  f"{'es' if removed != 1 else ''}. Edit > Undo restores them.")
-    return removed
+def clear_region_annotations(bv: Any) -> _Job:
+    """Remove the comment lines and tags added by Annotate, in a cancellable background task (undoable)."""
+
+    def work(progress: Callable[[int, int], bool]) -> Optional[str]:
+        try:
+            removed = adapter.clear_annotations(bv, progress=progress)
+        except Cancelled:
+            raise  # the transaction was reverted; the job reports the cancellation
+        except Exception as exc:
+            adapter.notify(MESSAGE_TITLE, f"Could not clear the annotations: {exc}", error=True)
+            return "failed"
+        adapter.notify(MESSAGE_TITLE, f"Removed Byte Atlas annotations from {removed:,} address"
+                                      f"{'es' if removed != 1 else ''}. Edit > Undo restores them.")
+        return "done"
+
+    return _start("clear annotations", _exclusive(bv, work))
 
 
 # -- command table -------------------------------------------------------------------------------
@@ -748,7 +857,7 @@ def _range_is_valid(bv: Any, start: Any, length: Any) -> bool:
 
 
 def _clear_is_valid(bv: Any) -> bool:
-    return bv is not None and bool(adapter.annotated_addresses(bv))
+    return bv is not None and adapter.has_annotations(bv)
 
 
 def _pixel_is_valid(bv: Any) -> bool:
@@ -760,7 +869,7 @@ def _saved_is_valid(bv: Any) -> bool:
     return last_image(bv) is not None
 
 
-_SOURCE_HINT = "of the configured source (setting byteatlas.source: the raw file or the mapped segments)"
+_SOURCE_HINT = "of the configured source (setting byte_atlas.source: the raw file or the mapped segments)"
 
 #: ``(kind, name, description, action, is_valid)`` for every command, in menu order.
 COMMANDS: Tuple[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]], ...] = (

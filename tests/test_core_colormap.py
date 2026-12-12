@@ -59,11 +59,13 @@ def test_entropy_ramp_rejects_non_numbers(value):
         colormap.heat_to_rgb(value)
 
 
-def test_class_colours_are_distinct_colorbrewer_set1():
+def test_class_colours_are_distinct_black_blue_green_red_white():
     colours = [colormap.class_to_rgb(cls) for cls in range(5)]
-    assert colours == [(0, 0, 0), (55, 126, 184), (77, 175, 74), (228, 26, 28), (255, 255, 255)]
+    assert colours == [(0, 0, 0), (40, 100, 220), (40, 160, 70), (210, 40, 40), (255, 255, 255)]
     assert len(set(colours)) == 5
     assert tuple(colours) == colormap.CLASS_COLORS
+    blue, green, red = colours[1:4]
+    assert blue[2] == max(blue) and green[1] == max(green) and red[0] == max(red)
 
 
 @pytest.mark.parametrize("cls", [-1, 5, True, 1.0, "1", None])
@@ -124,14 +126,21 @@ def test_unbacked_colour_is_outside_every_palette():
     assert all(colormap.entropy_to_rgb(v) != colormap.UNBACKED_COLOR for v in SAMPLES)
     assert all(colormap.heat_to_rgb(v) != colormap.UNBACKED_COLOR for v in SAMPLES)
     assert colormap.UNBACKED_COLOR not in colormap.CLASS_COLORS
+    # the documented reason no class blend can produce it
+    assert all(green >= 0.19 * red for red, green, _ in colormap.CLASS_COLORS)
+    rng = random.Random(11)
+    for _ in range(5000):
+        counts = [rng.choice((0, 0, 1, 2, 5, 50, 1000)) for _ in range(5)]
+        assert colormap.blend_class_colors(counts) != colormap.UNBACKED_COLOR, counts
 
 
 def test_blend_class_colors():
     assert colormap.blend_class_colors([1, 0, 0, 0, 0]) == (0, 0, 0)
     assert colormap.blend_class_colors([0, 0, 0, 0, 9]) == (255, 255, 255)
     assert colormap.blend_class_colors([0, 0, 0, 0, 0]) == (0, 0, 0)
-    assert colormap.blend_class_colors([49, 51, 0, 0, 0]) == (28, 64, 94)
-    assert colormap.blend_class_colors((0, 1, 1, 0, 0)) == (66, 151, 129)
+    # (51 * (40, 100, 220) + 50) // 100 and ((40, 100, 220) + (40, 160, 70) + 1) // 2, rounding half up
+    assert colormap.blend_class_colors([49, 51, 0, 0, 0]) == (20, 51, 112)
+    assert colormap.blend_class_colors((0, 1, 1, 0, 0)) == (40, 130, 145)
     for bad in ([1, 2, 3, 4], "abcde", None, [1, 2, 3, 4, -1], [1.0, 0, 0, 0, 0]):
         with pytest.raises(InputError):
             colormap.blend_class_colors(bad)

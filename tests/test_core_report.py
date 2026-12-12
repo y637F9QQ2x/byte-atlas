@@ -80,7 +80,7 @@ def test_hilbert_report_for_large_images_and_other_modes():
     html_text, text = report.hilbert_report("t", "src", 500, result)
     assert 'width="32" height="32"' in html_text  # 32-pixel tiles at full size
     assert "Entropy window" not in html_text
-    assert "printable ASCII" in text and "#377eb8" in text and "0xFF (padding, erased flash)" in text
+    assert "printable ASCII" in text and "#2864dc" in text and "0xFF (padding, erased flash)" in text
     assert "Pixels without data are magenta." in text
     full = renderer.hilbert_map(bytes(4), 1, "value")
     assert "without data" not in report.hilbert_report("t", "src", 4, full)[1]
@@ -119,7 +119,7 @@ def test_hilbert_report_describes_samples_markers_and_blending():
     text = report.hilbert_report("T", "f", len(data), result, marker_address=0x401064)[1]
     assert "256 bytes sampled from the middle of each pixel" in text
     assert "evenly spaced samples of 256 bytes per pixel" in text  # lengthened from 4096 / 64 = 64 bytes
-    assert "Entropy samples are never shorter than 256 bytes" in text and "more than byteatlas.maxBytes" in text
+    assert "Entropy samples are never shorter than 256 bytes" in text and "more than byte_atlas.maxBytes" in text
     x, y = result.marker
     assert f"0x401064 at pixel ({x}, {y}), yellow crosshair" in text
     assert "marked offset at pixel" in report.hilbert_report("T", "f", len(data), result)[1]
@@ -213,6 +213,23 @@ def test_regions_report_with_context_profile_and_relative_threshold():
         report.regions_report("T", "f", 1, scan, 256, 7.2, rows=[object()])
 
 
+def test_control_characters_cannot_break_the_markdown_table():
+    hostile = "evil\n| x | y |\r\nmore\x00\x1b\x7f"
+    rows = [
+        RegionRow(Region(0x2000, 4096, 7.9, 7.95), 0x402000, 0x2000, hostile, "rw\n-", True),
+        RegionRow(Region(0x9000, 2048, 7.8, 7.9), None, 0x9000, hostile, "", None),
+    ]
+    scan = RegionScan(tuple(row.region for row in rows), 40, False)
+    markdown, _ = report.regions_report("Byte Atlas: regions - a\nb.exe\r# heading", 'file "x\ny"', 40960, scan,
+                                        1024, 7.2, ["note\nwith | a break"], rows=rows)
+    lines = markdown.split("\n")
+    assert len([line for line in lines if line.startswith(("| [0x", "| file"))]) == len(rows)
+    assert not any(line.startswith(("| x", "more", 'y"', "b.exe", "# heading", "with")) for line in lines)
+    assert lines[0] == r"# Byte Atlas: regions \- a b.exe \# heading"
+    assert not any(character in markdown for character in "\r\x00\x1b\x7f")
+    assert r"evil \| x \| y \|  more" in markdown
+
+
 def test_regions_report_without_regions():
     markdown, text = report.regions_report("t", "src", 10, RegionScan((), 1, False), 1024, 7.5)
     assert "No block reached the threshold." in markdown
@@ -237,7 +254,7 @@ def test_legends():
     assert [label for label, _ in report.digraph_legend(1)] == ["never", "1 time"]
     assert [label for label, _ in report.digraph_legend(100)] == ["never", "1 time", "10 times", "100 times"]
     assert report.digraph_legend(100)[-1][1] == (255, 255, 255)
-    assert report.blend_example() == (28, 63, 92)
+    assert report.blend_example() == (20, 50, 110)  # half black, half printable blue (40, 100, 220), rounded up
 
 
 def test_documents_escape_everything():
@@ -296,7 +313,7 @@ def test_entropy_maps_that_read_everything_say_why():
     data = random_bytes(seeded(32), 32768)
     result = renderer.hilbert_map_source(bytes_reader(data), len(data), 6, "entropy", max_bytes=4096)
     text = report.hilbert_report("T", "f", len(data), result)[1]
-    assert ("The source holds 32,768 bytes, more than byteatlas.maxBytes (4,096), but samples that fit it would "
+    assert ("The source holds 32,768 bytes, more than byte_atlas.maxBytes (4,096), but samples that fit it would "
             "have been shorter than the entropy window (256 bytes)") in text
     assert "all 32,768 bytes (32.0 KiB) were read" in text
     assert re.search(r"^Bytes read +32,768 bytes \(32\.0 KiB\) \(every byte\)$", text, re.M)

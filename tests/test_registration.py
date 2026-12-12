@@ -14,6 +14,7 @@ import sys
 import uuid
 
 import binaryninja as bn
+import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PACKAGE_DIR = "byte_atlas"
@@ -94,3 +95,25 @@ def test_entry_point_swallows_import_error_without_binary_ninja(monkeypatch):
         assert bn.PluginCommand.registered == []
     finally:
         _unload(name)
+
+
+def test_import_errors_inside_the_plugin_are_not_hidden(monkeypatch):
+    # Inside Binary Ninja a broken plugin module must show up in the log, not silently drop the commands.
+    name = "bnplugin_" + uuid.uuid4().hex[:12]
+    monkeypatch.setitem(sys.modules, f"{name}.{PACKAGE_DIR}.core.report", None)
+    try:
+        with pytest.raises(ImportError, match="core.report"):
+            _load_entry(name)
+        assert bn.PluginCommand.registered == []
+    finally:
+        _unload(name)
+
+
+def test_entry_point_imported_as_a_plain_module_is_silent():
+    # pytest (--import-mode=importlib) or a linter may import the repository's __init__.py as a top-level
+    # module without a parent package, so the relative import cannot work there.
+    spec = importlib.util.spec_from_file_location("__init__", os.path.join(ROOT, "__init__.py"))
+    module = importlib.util.module_from_spec(spec)
+    assert not module.__package__
+    spec.loader.exec_module(module)
+    assert bn.PluginCommand.registered == []

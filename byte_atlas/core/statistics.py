@@ -40,6 +40,8 @@ MIN_CHI_SQUARE_BYTES = 5 * 256
 #: Most bytes read per region; longer regions are tested on evenly spaced samples.
 DEFAULT_SAMPLE = 1 << 22
 _SAMPLE_PIECE = 1 << 16
+#: Most bytes tallied per Counter.update call, so a large piece never holds the GIL in one long C call.
+_HISTOGRAM_SLICE = 1 << 18
 LOW_P = 0.01
 HIGH_P = 0.99
 _MAX_ITERATIONS = 10000
@@ -58,8 +60,63 @@ def chi_square_uniform(counts: Sequence[int]) -> float:
     return (256 * sum(c * c for c in values) - total * total) / total
 
 
+def _lower_series(a: float, x: float) -> float:
+    """``P(a, x)`` from the power series ``P = x**a * exp(-x) * sum(x**k / Gamma(a + k + 1), k >= 0)``.
+
+    The series (DLMF 8.7.1; Abramowitz and Stegun 6.5.29) is used for
+    ``x < a + 1``, where every ratio ``x / (a + k + 1)`` between consecutive
+    terms is below 1, so the terms only shrink.
+    """
+    term = math.exp(a * math.log(x) - x - math.lgamma(a + 1.0))
+    total = term
+    k = 0
+    while term > total * _EPSILON and k < _MAX_ITERATIONS:
+        k += 1
+        term *= x / (a + k)
+        total += term
+    return total
+
+
+def _upper_fraction(a: float, x: float) -> float:
+    """``Q(a, x)`` from Legendre's continued fraction, for ``x >= a + 1``.
+
+    ``Gamma(a, x) = exp(-x) * x**a * K`` with
+    ``K = 1 / (x + (1 - a) / (1 + 1 / (x + (2 - a) / (1 + 2 / (x + ...)))))``
+    (DLMF 8.9.2; Abramowitz and Stegun 6.5.31).  ``K`` is evaluated through
+    the convergents ``A(n) / B(n)`` of the fraction, with
+    ``A(n) = b(n) A(n-1) + a(n) A(n-2)`` and the same recurrence for ``B``,
+    rescaled after every step so that ``B(n)`` stays 1.
+    """
+    older_a, newer_a = 1.0, 0.0  # A(-1), A(0)
+    older_b, newer_b = 0.0, 1.0  # B(-1), B(0)
+    value = 0.0
+    for step in range(1, 2 * _MAX_ITERATIONS):
+        half = step // 2
+        if step % 2:  # partial numerator 1 (first step) or k, partial denominator x
+            numerator, denominator = (1.0 if step == 1 else float(half)), x
+        else:  # partial numerator k - a, partial denominator 1
+            numerator, denominator = half - a, 1.0
+        older_a, newer_a = newer_a, denominator * newer_a + numerator * older_a
+        older_b, newer_b = newer_b, denominator * newer_b + numerator * older_b
+        if newer_b == 0.0:  # this convergent is undefined; the next one is not
+            continue
+        scale = 1.0 / newer_b
+        older_a, newer_a, older_b, newer_b = older_a * scale, newer_a * scale, older_b * scale, 1.0
+        if step % 2:  # compare every second convergent, each after a partial denominator x
+            converged = abs(newer_a - value) <= _EPSILON * abs(newer_a)
+            value = newer_a
+            if converged and step > 1:
+                break
+    return math.exp(a * math.log(x) - x - math.lgamma(a)) * value
+
+
 def upper_gamma_q(a: float, x: float) -> float:
-    """Regularised upper incomplete gamma function ``Q(a, x)`` for ``a > 0``, ``x >= 0``."""
+    """Regularised upper incomplete gamma function ``Q(a, x) = Gamma(a, x) / Gamma(a)`` for ``a > 0``, ``x >= 0``.
+
+    Computed as ``1 - P(a, x)`` from the power series when ``x < a + 1`` and
+    from Legendre's continued fraction otherwise (see :func:`_lower_series`
+    and :func:`_upper_fraction` for the formulas).
+    """
     shape = as_real(a, "a")
     point = as_real(x, "x")
     if not shape > 0.0 or not point >= 0.0 or math.isinf(shape):
@@ -68,40 +125,11 @@ def upper_gamma_q(a: float, x: float) -> float:
         return 1.0
     if math.isinf(point):
         return 0.0
-    log_prefix = shape * math.log(point) - point - math.lgamma(shape)
     if point < shape + 1.0:
-        # series for P(a, x)
-        term = 1.0 / shape
-        total = term
-        denominator = shape
-        for _ in range(_MAX_ITERATIONS):
-            denominator += 1.0
-            term *= point / denominator
-            total += term
-            if abs(term) < abs(total) * _EPSILON:
-                break
-        return min(1.0, max(0.0, 1.0 - total * math.exp(log_prefix)))
-    # continued fraction for Q(a, x) (modified Lentz)
-    tiny = 1e-300
-    b = point + 1.0 - shape
-    c = 1.0 / tiny
-    d = 1.0 / b
-    h = d
-    for index in range(1, _MAX_ITERATIONS):
-        an = -index * (index - shape)
-        b += 2.0
-        d = an * d + b
-        if abs(d) < tiny:
-            d = tiny
-        c = b + an / c
-        if abs(c) < tiny:
-            c = tiny
-        d = 1.0 / d
-        delta = d * c
-        h *= delta
-        if abs(delta - 1.0) < _EPSILON:
-            break
-    return min(1.0, max(0.0, math.exp(log_prefix) * h))
+        value = 1.0 - _lower_series(shape, point)
+    else:
+        value = _upper_fraction(shape, point)
+    return min(1.0, max(0.0, value))
 
 
 def chi_square_p_value(statistic: float, dof: int = 255) -> float:
@@ -158,7 +186,9 @@ class ByteStatistics:
         else:
             self._pairs.add_separate(data)
         buf = bytes(data)
-        self._histogram.update(buf)
+        view = memoryview(buf)
+        for low in range(0, len(buf), _HISTOGRAM_SLICE):
+            self._histogram.update(view[low:low + _HISTOGRAM_SLICE])
         self.size += len(buf)
 
     def histogram(self) -> list:

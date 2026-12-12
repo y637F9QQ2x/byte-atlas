@@ -144,6 +144,41 @@ def test_pair_counter_matches_one_shot_counting():
         joined.add("text")
 
 
+def _recording_counter(sizes):
+    class RecordingCounter(Counter):
+        def update(self, iterable=None, /, **kwds):
+            if iterable is not None:
+                sizes.append(len(iterable))
+            super().update(iterable, **kwds)
+
+    return RecordingCounter
+
+
+def test_counting_runs_in_bounded_slices(monkeypatch):
+    # no single Counter.update call may cover more than _WORDS_PER_CALL words (a long C call holds the GIL)
+    sizes = []
+    monkeypatch.setattr(digraph, "Counter", _recording_counter(sizes))
+    monkeypatch.setattr(digraph, "_WORDS_PER_CALL", 64)
+    rng = seeded(11)
+    for size in (2, 3, 127, 128, 129, 130, 255, 256, 257, 1000, 1001, 4097, 4098):
+        data = random_bytes(rng, size)
+        sizes.clear()
+        flat = digraph.byte_pair_counts(data)
+        assert sizes and max(sizes) <= 64
+        if size > 4 * 64:
+            assert len(sizes) > 2  # the range really was split
+        assert [flat[row << 8:(row + 1) << 8] for row in range(256)] == naive_pairs(data)
+        sizes.clear()
+        counter = digraph.PairCounter()
+        start = 0
+        while start < size:
+            step = rng.randint(1, 700)
+            counter.add(data[start:start + step])
+            start += step
+        assert not sizes or max(sizes) <= 64
+        assert counter.counts() == flat
+
+
 def test_top_pairs():
     counts = digraph.byte_pair_counts(b"abababcc")
     assert digraph.top_pairs(counts, 3) == [(0x61, 0x62, 3), (0x62, 0x61, 2), (0x62, 0x63, 1)]

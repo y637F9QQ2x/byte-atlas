@@ -23,20 +23,22 @@ __all__ = [
 
 Rgb = Tuple[int, int, int]
 
-#: Colours of the five byte classes (see ``entropy.byte_class``).  Blue,
-#: green and red are the first three colours of ColorBrewer's "Set1"; 0xFF
-#: (padding, erased flash) is white, as in binvis.
+#: Colours of the five byte classes (see ``entropy.byte_class``): black for
+#: the zero byte, blue for printable ASCII, green for ASCII control
+#: characters, red for high bytes and white for 0xFF (padding, erased flash).
 CLASS_COLORS: Tuple[Rgb, Rgb, Rgb, Rgb, Rgb] = (
     (0, 0, 0),  # 0: zero byte
-    (55, 126, 184),  # 1: printable ASCII (Set1 blue)
-    (77, 175, 74),  # 2: ASCII control (Set1 green)
-    (228, 26, 28),  # 3: high byte 0x80-0xFE (Set1 red)
-    (255, 255, 255),  # 4: 0xFF
+    (40, 100, 220),  # 1: printable ASCII (blue)
+    (40, 160, 70),  # 2: ASCII control (green)
+    (210, 40, 40),  # 3: high byte 0x80-0xFE (red)
+    (255, 255, 255),  # 4: 0xFF (white)
 )
 
 #: Pixels that only show zero-fill memory with no file bytes behind it
-#: (``.bss``).  No palette here produces a colour whose green is 0 while red
-#: and blue are both non-zero, so this cannot be mistaken for data.
+#: (``.bss``): green 0 with red and blue non-zero.  The entropy, heat and
+#: value maps never produce such a colour, and every class colour with
+#: non-zero red has at least 0.19 times as much green, so neither a class
+#: colour nor a blend of them can be this one: it cannot be mistaken for data.
 UNBACKED_COLOR: Rgb = (96, 0, 96)
 
 

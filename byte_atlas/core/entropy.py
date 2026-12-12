@@ -18,7 +18,6 @@ exactly 0.0; a window whose bytes are all distinct is exactly ``log2(w)``.
 
 from __future__ import annotations
 
-import functools
 import math
 from collections import Counter
 from collections.abc import Sequence
@@ -59,6 +58,9 @@ MAX_VALUES = 1 << 22
 _FIXED_POINT_BITS = 52
 _SCALE = float(1 << _FIXED_POINT_BITS)
 _PROGRESS_BYTES = 1 << 18
+#: Most bytes tallied per Counter.update call (about 12 ms of C work), so a long
+#: window never holds the GIL in one long C call.
+_COUNT_SLICE = 1 << 18
 
 ZERO = 0
 PRINTABLE = 1
@@ -129,6 +131,15 @@ def _entropy(fixed: int, distinct: int, top: float, denominator: int) -> float:
     return min(value, top, 8.0)
 
 
+def _histogram(buf: bytes, start: int, stop: int) -> Counter:
+    """Byte histogram of ``buf[start:stop]``, tallied in slices of at most ``_COUNT_SLICE`` bytes."""
+    view = memoryview(buf)
+    counts: Counter = Counter()
+    for low in range(start, stop, _COUNT_SLICE):
+        counts.update(view[low:min(low + _COUNT_SLICE, stop)])
+    return counts
+
+
 def _histogram_entropy(counts: Any, length: int, table: _FixedLog) -> float:
     values = list(counts)
     if length <= 0:
@@ -140,7 +151,7 @@ def _histogram_entropy(counts: Any, length: int, table: _FixedLog) -> float:
 def shannon_entropy(data: Any) -> float:
     """Return the Shannon entropy of the whole buffer in bits per byte (0.0 for empty input)."""
     buf = as_bytes(data)
-    return _histogram_entropy(Counter(buf).values(), len(buf), _FixedLog())
+    return _histogram_entropy(_histogram(buf, 0, len(buf)).values(), len(buf), _FixedLog())
 
 
 def window_entropies(
@@ -192,7 +203,7 @@ def window_entropies(
         # Recount once the shift is a sizeable part of the window: sliding costs
         # two Python-level updates per byte shifted, recounting is mostly C work.
         if previous < 0 or delta >= width or 4 * delta >= width + 128:
-            pending = Counter(buf[start:start + width])
+            pending = _histogram(buf, start, start + width)
             fixed = sum(map(lookup, pending.values()))
             distinct = len(pending)
             work += width
@@ -275,8 +286,9 @@ def block_entropy(
     interval = max(1, _PROGRESS_BYTES // width)
     out: List[float] = []
     for index in range(count):
-        piece = buf[index * width:(index + 1) * width]
-        out.append(_histogram_entropy(Counter(piece).values(), len(piece), table))
+        low = index * width
+        high = min(low + width, size)
+        out.append(_histogram_entropy(_histogram(buf, low, high).values(), high - low, table))
         if progress is not None and index % interval == interval - 1:
             tick(progress, index + 1, count)
     tick(progress, count, count)
@@ -303,7 +315,6 @@ def normalized_entropy(value: float, length: int) -> float:
 _TAIL_SIGMAS = 12
 
 
-@functools.lru_cache(maxsize=4096)
 def _expected_random_entropy(size: int) -> float:
     if size < 2:
         return 0.0
@@ -330,19 +341,26 @@ def expected_random_entropy(length: int) -> float:
     expectation ``log2(n) - (256 / n) * E[c * log2(c)]`` with ``c`` binomial
     ``(n, 1/256)``; it is about 7.17 for 256 bytes, 7.81 for 1024 bytes and
     approaches 8.0 for long windows.
+
+    Each call computes the value afresh (the core keeps no module-level cache);
+    callers that need it for many windows of one length compute it once and
+    pass it to :func:`relative_entropy` as ``expected``.
     """
     return _expected_random_entropy(as_int(length, "length", 0, MAX_WINDOW))
 
 
-def relative_entropy(value: float, length: int) -> float:
+def relative_entropy(value: float, length: int, *, expected: Optional[float] = None) -> float:
     """Entropy of a ``length``-byte window as a fraction of what random data scores, in ``[0, 1]``.
 
     Random data scores about 1.0 at any window length, so colours and
     thresholds based on this do not depend on the window or block size.
-    NaN and negative values give 0.
+    NaN and negative values give 0.  ``expected``, when given, must be
+    ``expected_random_entropy(length)`` computed by the caller (so a loop over
+    many windows of one length computes it once); the result is identical.
     """
-    expected = expected_random_entropy(length)
+    size = as_int(length, "length", 0, MAX_WINDOW)
+    top = _expected_random_entropy(size) if expected is None else as_real(expected, "expected")
     level = as_real(value, "value")
-    if expected <= 0.0 or not level > 0.0:
+    if top <= 0.0 or not level > 0.0:
         return 0.0
-    return min(level / expected, 1.0)
+    return min(level / top, 1.0)

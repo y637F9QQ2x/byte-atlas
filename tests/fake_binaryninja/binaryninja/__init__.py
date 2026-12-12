@@ -207,15 +207,28 @@ class Settings:
         for scope in props.get("ignore", []):
             if scope not in _SCOPES:
                 return f"bad ignore scope {scope}"
+        aliases = props.get("aliases", [])
+        if not isinstance(aliases, list) or not all(isinstance(alias, str) and "." in alias for alias in aliases):
+            return "aliases must be a list of setting keys"
+        if key in aliases or any(alias in Settings.schema for alias in aliases):
+            return "an alias names a registered setting"
         return None
 
     def contains(self, key: str) -> bool:
-        return key in Settings.schema
+        # an alias of a registered setting counts as present too
+        return key in Settings.schema or any(key in props.get("aliases", []) for props in Settings.schema.values())
 
     def _get(self, key: str) -> Any:
+        # ``values`` stands for the stored settings, which (like a settings file read at start-up) may hold
+        # keys that no registered setting uses any more.
         if key in Settings.values:
             return Settings.values[key]
         if key in Settings.schema:
+            # The schema's "aliases" name deprecated keys of a renamed setting: a value stored under an old
+            # key is the setting's value until one is stored under the new key.
+            for alias in Settings.schema[key].get("aliases", []):
+                if alias in Settings.values:
+                    return Settings.values[alias]
             return copy.deepcopy(Settings.schema[key].get("default"))
         return None
 
@@ -746,7 +759,7 @@ class BinaryView:
 
     def read(self, addr: int, length: int) -> bytes:
         if addr < 0 or length < 0:
-            raise ValueError("length and address must both be positive")
+            raise ValueError(f"stand-in read: negative address {addr} or size {length}")
         self.reads.append((addr, length))
         for address, blob in self._memory:
             if address <= addr < address + len(blob):

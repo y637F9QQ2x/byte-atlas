@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 from _support import random_bytes, seeded
 
 from byte_atlas import bn_adapter as adapter
-from byte_atlas.core import annotations
-from byte_atlas.core.errors import Cancelled
+from byte_atlas.core import annotations, regions
+from byte_atlas.core.errors import Cancelled, InputError
 from byte_atlas.core.profile import EntropyProfile
 from byte_atlas.core.regions import Region
 
@@ -157,7 +159,7 @@ def test_view_source_joins_segments_and_leaves_out_zero_fill(bn):
     assert _spans(source) == [(0, 0x1000, 0x401000, 0x401000, ".text", False),
                               (0x1000, 0x1000, 0x402000, 0x402000, ".data", False)]
     assert source.reader(0, source.length) == raw[0x400:0x2400]
-    assert any("2,048 bytes of zero-fill memory" in note and "byteatlas.includeUnbacked" in note
+    assert any("2,048 bytes of zero-fill memory" in note and "byte_atlas.includeUnbacked" in note
                for note in source.notes)
     included = adapter.view_source(bv, include_unbacked=True)
     assert _spans(included)[-1] == (0x2000, 0x800, 0x403000, 0x403000, ".bss", True)
@@ -309,7 +311,9 @@ def test_annotate_and_clear_round_trip(bn):
     assert bv.transactions == 1
     line = annotations.region_comment(regions[0], "likely compressed")
     assert bv.get_comment_at(0x401000) == "user note\n" + line
-    assert bv.metadata[adapter.ANNOTATION_KEY] == [0x401000, 0x405000]
+    assert json.loads(bv.metadata[adapter.STATE_KEY]) == {
+        "format": "byte-atlas-state", "version": 1, "annotated": [0x401000, 0x405000]}
+    assert adapter.ANNOTATION_KEY not in bv.metadata
     assert [(tag.type.name, tag.data) for tag in bv.tags[0x401000]] == [(adapter.TAG_TYPE, line)]
     assert bv.tag_type_map[adapter.TAG_TYPE].icon == adapter.TAG_ICON
     # running it again changes no comment and keeps exactly one tag per address
@@ -321,7 +325,7 @@ def test_annotate_and_clear_round_trip(bn):
     assert (updated.added, updated.updated, updated.removed) == (0, 1, 0)
     assert adapter.clear_annotations(bv) == 2
     assert bv.comments == {0x401000: "user note"} and bv.tags == {}
-    assert adapter.ANNOTATION_KEY not in bv.metadata
+    assert adapter.ANNOTATION_KEY not in bv.metadata and adapter.STATE_KEY not in bv.metadata
     assert adapter.clear_annotations(bv) == 0
 
 
@@ -335,12 +339,12 @@ def test_annotate_removes_stale_annotations_from_earlier_runs(bn):
     assert (second.added, second.updated, second.removed) == (1, 0, 1)
     assert bv.get_comment_at(0x402000) == "keep this"
     assert 0x402000 not in bv.tags
-    assert bv.metadata[adapter.ANNOTATION_KEY] == [0x401000, 0x408000]
+    assert json.loads(bv.metadata[adapter.STATE_KEY])["annotated"] == [0x401000, 0x408000]
     # a run that finds nothing removes everything it added before
     empty = adapter.annotate_regions(bv, [])
     assert (empty.added, empty.removed) == (0, 2)
     assert bv.comments == {0x402000: "keep this"} and bv.tags == {}
-    assert adapter.ANNOTATION_KEY not in bv.metadata
+    assert adapter.ANNOTATION_KEY not in bv.metadata and adapter.STATE_KEY not in bv.metadata
     assert bv.transactions == 3
 
 
@@ -398,7 +402,7 @@ def test_clear_skips_addresses_whose_comment_was_edited_away(bn):
     bv.set_comment_at(4, "rewritten by the user")
     assert adapter.clear_annotations(bv) == 0
     assert bv.comments == {4: "rewritten by the user"}
-    assert adapter.ANNOTATION_KEY not in bv.metadata
+    assert adapter.ANNOTATION_KEY not in bv.metadata and adapter.STATE_KEY not in bv.metadata
 
 
 def test_failed_annotation_is_rolled_back(bn, monkeypatch):
@@ -417,7 +421,7 @@ def test_failed_annotation_is_rolled_back(bn, monkeypatch):
     with pytest.raises(RuntimeError):
         adapter.annotate_regions(bv, _entries(Region(0x10, 0x10, 7.9, 8.0), Region(0x40, 0x10, 7.9, 8.0)))
     assert bv.comments == {0x10: "keep me"} and bv.tags == {}
-    assert adapter.ANNOTATION_KEY not in bv.metadata
+    assert adapter.ANNOTATION_KEY not in bv.metadata and adapter.STATE_KEY not in bv.metadata
 
 
 def test_notify_shows_a_message_box_on_the_main_thread(bn, monkeypatch):
@@ -476,3 +480,196 @@ def test_too_many_sections_fall_back_to_segments(bn, monkeypatch):
     assert [s.name for s in adapter.view_source(broken).source_map.spans] == ["section 0x1000", "segment 0x1000"]
     broken._sections = None  # .values() fails
     assert [s.name for s in adapter.view_source(broken).source_map.spans] == ["segment 0x1000"]
+
+
+# -- versioned per-view state ----------------------------------------------------------------
+
+
+def test_annotations_from_the_legacy_key_are_cleared_and_replaced(bn):
+    bv = bn.BinaryView(bytes(0x10000), 0x400000)
+    old = Region(0x401000, 0x1000, 7.9, 8.0)
+    line = annotations.region_comment(old, "likely compressed")
+    bv.set_comment_at(0x401000, "user note\n" + line)
+    bv.metadata[adapter.ANNOTATION_KEY] = [0x401000]  # what Byte Atlas 1.0.0 stored
+    assert adapter.annotated_addresses(bv) == [0x401000] and adapter.has_annotations(bv)
+    result = adapter.annotate_regions(bv, _entries(Region(0x403000, 0x800, 7.6, 7.7)))
+    assert (result.added, result.removed) == (1, 1)
+    assert bv.get_comment_at(0x401000) == "user note"
+    assert adapter.ANNOTATION_KEY not in bv.metadata
+    assert json.loads(bv.metadata[adapter.STATE_KEY])["annotated"] == [0x403000]
+    legacy = bn.BinaryView(bytes(0x100))
+    adapter.annotate_regions(legacy, _entries(Region(0x10, 0x40, 7.9, 8.0)), tags=False)
+    del legacy.metadata[adapter.STATE_KEY]  # as if 1.0.0 had annotated it
+    legacy.metadata[adapter.ANNOTATION_KEY] = [0x10]
+    assert adapter.clear_annotations(legacy) == 1
+    assert legacy.comments == {} and not legacy.metadata and not adapter.has_annotations(legacy)
+
+
+def test_state_round_trips_with_version_1(bn):
+    bv = bn.BinaryView(bytes(0x100))
+    adapter.annotate_regions(bv, _entries(Region(0x40, 8, 7.9, 8.0), Region(0x10, 8, 7.9, 8.0)), tags=False)
+    raw = bv.metadata[adapter.STATE_KEY]
+    assert isinstance(raw, str)
+    assert json.loads(raw) == {"format": adapter.STATE_FORMAT, "version": adapter.STATE_VERSION,
+                               "annotated": [0x10, 0x40]}
+    assert adapter.STATE_VERSION == 1 and adapter.annotated_addresses(bv) == [0x10, 0x40]
+    assert set(bv.metadata) == {adapter.STATE_KEY}
+
+
+@pytest.mark.parametrize("raw", [
+    "{not json",
+    json.dumps({"format": "something-else", "version": 1, "annotated": [16]}),
+    json.dumps({"format": "byte-atlas-state", "version": 1, "annotated": ["16", None, True, -1]}),
+    json.dumps({"format": "byte-atlas-state", "version": 1, "annotated": {"16": 1}}),
+    json.dumps({"format": "byte-atlas-state", "version": "1", "annotated": [16]}),
+    json.dumps({"format": "byte-atlas-state", "version": 0, "annotated": [16]}),
+    json.dumps(["byte-atlas-state", 1, [16]]),
+    "[" * 100000,
+    16,
+    [16],
+])
+def test_corrupt_state_is_treated_as_empty(bn, raw):
+    bv = bn.BinaryView(bytes(0x100))
+    bv.metadata[adapter.STATE_KEY] = raw
+    bv.metadata[adapter.ANNOTATION_KEY] = [0x20]  # a present state wins over the legacy list
+    assert adapter.annotated_addresses(bv) == []
+
+
+def test_state_from_a_newer_version_is_ignored_with_a_warning(bn):
+    bv = bn.BinaryView(bytes(0x100))
+    bv.metadata[adapter.STATE_KEY] = json.dumps({"format": "byte-atlas-state", "version": 2, "annotated": [16]})
+    assert adapter.annotated_addresses(bv) == []
+    assert any(level == "warn" and "format version 2" in text for level, text, _ in bn.LOG)
+
+
+def test_state_from_a_newer_version_is_never_overwritten(bn):
+    bv = bn.BinaryView(bytes(0x100))
+    newer = json.dumps({"format": "byte-atlas-state", "version": 2, "annotated": [16], "extra": {"kept": True}})
+    bv.metadata[adapter.STATE_KEY] = newer
+    bv.set_comment_at(0x10, "Byte Atlas: high-entropy region [0x10, 0x20) written by a newer version")
+    for change in (lambda: adapter.annotate_regions(bv, _entries(Region(0x40, 8, 7.9, 8.0)), tags=False),
+                   lambda: adapter.clear_annotations(bv)):
+        with pytest.raises(InputError, match="newer version of Byte Atlas; nothing was changed"):
+            change()
+        assert bv.metadata == {adapter.STATE_KEY: newer}
+        assert bv.comments == {0x10: "Byte Atlas: high-entropy region [0x10, 0x20) written by a newer version"}
+    assert adapter.has_annotations(bv) is True
+
+
+def test_has_annotations_is_a_cheap_presence_check(bn):
+    bv = bn.BinaryView(bytes(0x100))
+    assert adapter.has_annotations(bv) is False
+    bv.metadata[adapter.ANNOTATION_KEY] = []
+    assert adapter.has_annotations(bv) is False
+    bv.metadata[adapter.ANNOTATION_KEY] = [5]
+    assert adapter.has_annotations(bv) is True
+    del bv.metadata[adapter.ANNOTATION_KEY]
+    bv.metadata[adapter.STATE_KEY] = json.dumps({"format": "byte-atlas-state", "version": 1, "annotated": [5]})
+    assert adapter.has_annotations(bv) is True
+
+    class Exploding:
+        def query_metadata(self, key):
+            raise RuntimeError("database closed")
+
+    assert adapter.has_annotations(Exploding()) is False
+
+
+def test_clearing_polls_progress_and_cancelling_reverts_everything(bn):
+    bv = bn.BinaryView(bytes(0x1000))
+    bv.set_comment_at(0x100, "user note")
+    adapter.annotate_regions(bv, _entries(*(Region(0x100 * i, 0x40, 7.9, 8.0) for i in range(1, 5))))
+    comments, tags, metadata = dict(bv.comments), {k: list(v) for k, v in bv.tags.items()}, dict(bv.metadata)
+    calls = []
+
+    def stop_after_the_first(done, total):
+        calls.append((done, total))
+        return False
+
+    with pytest.raises(Cancelled):
+        adapter.clear_annotations(bv, progress=stop_after_the_first)
+    assert calls == [(1, 4)]
+    assert bv.comments == comments and bv.metadata == metadata
+    assert {k: [t.data for t in v] for k, v in bv.tags.items()} == {k: [t.data for t in v] for k, v in tags.items()}
+    seen = []
+    assert adapter.clear_annotations(bv, progress=lambda done, total: seen.append((done, total))) == 4
+    assert seen == [(1, 4), (2, 4), (3, 4), (4, 4)] and bv.comments == {0x100: "user note"}
+
+
+# -- region limits across spans ----------------------------------------------------------------
+
+
+def test_later_spans_are_scanned_only_for_the_regions_still_missing(bn, monkeypatch):
+    rng = seeded(13)
+    one = b"".join(random_bytes(rng, 1024) + bytes(1024) for _ in range(3))  # 3 regions per segment
+    bv = bn.BinaryView(segments=[(0x1000, one), (0x10000, one), (0x20000, one)])
+    source = adapter.view_source(bv)
+    calls = []
+    original = adapter.scan_source
+
+    def spy(reader, length, **kwargs):
+        calls.append((kwargs["offset"], kwargs["limit"], kwargs["refine"]))
+        return original(reader, length, **kwargs)
+
+    monkeypatch.setattr(adapter, "scan_source", spy)
+    scan, rows = adapter.scan_regions(bv, source, block=1024, threshold=7.2, limit=4)
+    assert calls == [(0, 4, True), (len(one), 1, True), (2 * len(one), 1, False)]
+    assert len(rows) == 4 and scan.truncated
+    # the result is what scanning every span with the full limit gives
+    full = regions.combine_scans([original(source.reader, span.length, offset=span.offset, base=span.offset,
+                                           block=1024, threshold=7.2, limit=4, relative=True, refine=True)
+                                  for span in source.source_map.spans], 4)
+    assert scan == full
+    calls.clear()
+    exact, rows = adapter.scan_regions(bv, source, block=1024, threshold=7.2, limit=9)
+    assert [limit for _, limit, _ in calls] == [9, 6, 3] and len(rows) == 9 and not exact.truncated
+    with pytest.raises(InputError):
+        adapter.scan_regions(bv, source, block=1024, threshold=7.2, limit=0)
+
+
+# -- very large views ----------------------------------------------------------------------------
+
+
+def test_twenty_thousand_contiguous_segments_still_make_one_exact_map(bn):
+    count = 20000
+    chunks = [bytes((i & 0xFF, i >> 8)) * 8 for i in range(count)]
+    raw = b"".join(chunks)
+    bv = bn.BinaryView(segments=[(0x100000 + 16 * i, chunk, 16 * i) for i, chunk in enumerate(chunks)], raw=raw)
+    for source in (adapter.view_source(bv), adapter.file_source(bv)):
+        spans = source.source_map.spans
+        assert len(spans) <= adapter.MAX_SPANS and source.length == len(raw)
+        assert spans[0].name == f"segment 0x100000 (+{count - 1} more)"
+        for i in range(0, count, 997):
+            assert source.source_map.offset_of(0x100000 + 16 * i) == 16 * i
+            assert source.source_map.address_of(16 * i + 3) == 0x100000 + 16 * i + 3
+            assert source.reader(16 * i, 16) == chunks[i]
+
+
+def test_views_that_do_not_fit_even_after_merging_are_refused_clearly(bn, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_SPANS", 2)
+    bv = bn.BinaryView(segments=[(0x1000, b"a" * 16), (0x2000, b"b" * 16), (0x3000, b"c" * 16)])
+    with pytest.raises(InputError, match="3 segments"):
+        adapter.view_source(bv)
+    contiguous = bn.BinaryView(segments=[(0x1000, b"a" * 16), (0x1010, b"b" * 16), (0x1020, b"c" * 16)])
+    assert [s.name for s in adapter.view_source(contiguous).source_map.spans] == ["segment 0x1000 (+2 more)"]
+
+
+def test_selection_with_too_many_sections_falls_back_to_segments(bn, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_SPANS", 3)
+    sections = [bn.Section(f"s{i}", 0x1000 + 16 * i, 16) for i in range(8)]
+    bv = bn.BinaryView(b"y" * 128, 0x1000, sections=sections)
+    source = adapter.selection_source(bv, 0x1000, 128)
+    assert [s.name for s in source.source_map.spans] == ["segment 0x1000"] and source.length == 128
+
+
+def test_sections_and_segments_past_the_limits_are_noted(bn, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_SECTIONS", 4)
+    sections = [bn.Section(f"s{i}", 0x1000 + 16 * i, 16) for i in range(6)]
+    bv = bn.BinaryView(b"y" * 128, 0x1000, sections=sections, raw=b"y" * 128)
+    for source in (adapter.view_source(bv), adapter.file_source(bv), adapter.selection_source(bv, 0x1000, 64)):
+        assert "The view has 6 sections; only the first 4 name the pieces of the map." in source.notes
+    monkeypatch.setattr(adapter, "MAX_SEGMENTS", 2)
+    many = bn.BinaryView(segments=[(0x1000 * (i + 1), b"z" * 16) for i in range(3)], raw=b"z" * 48)
+    view = adapter.view_source(many)
+    assert "The view has 3 segments; only the first 2 are used." in view.notes and view.length == 32
+    note = "The view has 6 sections; only the first 4 name the pieces of the map."
+    assert adapter.view_source(bv).notes.count(note) == 1

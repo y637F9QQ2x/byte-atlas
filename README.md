@@ -22,7 +22,7 @@ encrypted data), including file overlays that no segment maps.
   From an address to the map: **Locate Current Address** draws a crosshair on
   the pixel holding the cursor address.
 - Sources of any size: data is read in pieces, and maps of sources larger than
-  `byteatlas.maxBytes` are built from evenly spaced samples, so the whole file
+  `byte_atlas.maxBytes` are built from evenly spaced samples, so the whole file
   is always shown.
 - Entropy colours and region thresholds are corrected for the small-sample
   bias of short windows, so encrypted data is fully red and scores the same
@@ -38,33 +38,49 @@ encrypted data), including file overlays that no segment maps.
 - Images are shown in HTML reports and can be saved as PNG files.
 - The analysis code in `byte_atlas/core/` uses only the Python standard library.
 
+## Installation
+
+- **Extension Manager:** open `Plugins > Manage Extensions`, search for
+  `Byte Atlas` and install it (once it is listed there).
+- **Manually:** clone or unpack this repository into the Binary Ninja user
+  plugin folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+
+  ```
+  git clone https://github.com/y637F9QQ2x/byte-atlas
+  ```
+
+Requires Binary Ninja build 10601 or newer with Python 3. There are no Python
+dependencies outside the standard library.
+
 ## Usage
 
 The commands are in the **Plugins > Byte Atlas** menu and the command palette.
-The whole-view commands read the bytes selected by `byteatlas.source` (the raw
+The whole-view commands read the bytes selected by `byte_atlas.source` (the raw
 file by default); the selection commands work on the selected range.
 
 | Command | What it does |
 |---|---|
-| Byte Atlas > Hilbert Map > Entropy | Hilbert map coloured by local Shannon entropy: blue (none), green (half), red (as much as random data scores in a window of that length). |
-| Byte Atlas > Hilbert Map > Byte Class | Hilbert map coloured by byte class: black 0x00, blue printable ASCII 0x20-0x7E, green ASCII control 0x01-0x1F and 0x7F, red 0x80-0xFE, white 0xFF. |
-| Byte Atlas > Hilbert Map > Byte Value | Hilbert map shaded by byte value, black 0x00 to white 0xFF. |
-| Byte Atlas > Hilbert Map > Locate Current Address | Right-click (or palette) command at the cursor: draws a Hilbert map, in the mode used last, with a yellow crosshair on the pixel holding the current address. |
-| Byte Atlas > Hilbert Map > Go to Pixel... | Asks for a pixel `x, y` of the last Hilbert map of this view and navigates to the first address it shows. |
-| Byte Atlas > Byte-Pair Map | 256 x 256 image: row = a byte, column = the byte that follows it, brightness = how often that pair occurs. |
-| Byte Atlas > High-Entropy Regions > Show Report | Markdown report of the runs of high-entropy blocks, with links, sections, permissions, a chi-square hint and an entropy profile. |
-| Byte Atlas > High-Entropy Regions > Annotate | Adds one comment line and a "High Entropy" tag at the start of every mapped region, as one undoable action, and removes those of earlier runs that are no longer regions. Existing comment text is kept. |
-| Byte Atlas > High-Entropy Regions > Clear Annotations | Removes the lines and tags added by Annotate and leaves all other comment text and tags alone. |
-| Byte Atlas > Selection > Hilbert Map (Entropy) | Entropy Hilbert map of the selected bytes. |
-| Byte Atlas > Selection > Hilbert Map (Byte Class) | Byte-class Hilbert map of the selected bytes. |
-| Byte Atlas > Selection > Hilbert Map (Byte Value) | Byte-value Hilbert map of the selected bytes. |
-| Byte Atlas > Selection > Byte-Pair Map | Byte-pair map of the selected bytes. |
-| Byte Atlas > Save Last Image As... | Saves the last image rendered for this view as a PNG file. |
+| Plugins > Byte Atlas > Hilbert Map > Entropy | Hilbert map coloured by local Shannon entropy: blue (none), green (half), red (as much as random data scores in a window of that length). |
+| Plugins > Byte Atlas > Hilbert Map > Byte Class | Hilbert map coloured by byte class: black 0x00, blue printable ASCII 0x20-0x7E, green ASCII control 0x01-0x1F and 0x7F, red 0x80-0xFE, white 0xFF. |
+| Plugins > Byte Atlas > Hilbert Map > Byte Value | Hilbert map shaded by byte value, black 0x00 to white 0xFF. |
+| Plugins > Byte Atlas > Hilbert Map > Locate Current Address | Right-click (or palette) command at the cursor: draws a Hilbert map, in the mode used last, with a yellow crosshair on the pixel holding the current address. |
+| Plugins > Byte Atlas > Hilbert Map > Go to Pixel... | Asks for a pixel `x, y` of the last Hilbert map of this view and navigates to the first address it shows. |
+| Plugins > Byte Atlas > Byte-Pair Map | 256 x 256 image: row = a byte, column = the byte that follows it, brightness = how often that pair occurs. |
+| Plugins > Byte Atlas > High-Entropy Regions > Show Report | Markdown report of the runs of high-entropy blocks, with links, sections, permissions, a chi-square hint and an entropy profile. |
+| Plugins > Byte Atlas > High-Entropy Regions > Annotate | Adds one comment line and a "High Entropy" tag at the start of every mapped region, as one undoable action, and removes those of earlier runs that are no longer regions. Existing comment text is kept. |
+| Plugins > Byte Atlas > High-Entropy Regions > Clear Annotations | Removes the lines and tags added by Annotate and leaves all other comment text and tags alone. |
+| Plugins > Byte Atlas > Selection > Hilbert Map (Entropy) | Entropy Hilbert map of the selected bytes. |
+| Plugins > Byte Atlas > Selection > Hilbert Map (Byte Class) | Byte-class Hilbert map of the selected bytes. |
+| Plugins > Byte Atlas > Selection > Hilbert Map (Byte Value) | Byte-value Hilbert map of the selected bytes. |
+| Plugins > Byte Atlas > Selection > Byte-Pair Map | Byte-pair map of the selected bytes. |
+| Plugins > Byte Atlas > Save Last Image As... | Saves the last image rendered for this view as a PNG file. |
 
-The map and region commands run as background tasks that report one rising
-percentage in the status bar and can be cancelled. Results that are not a
-report (Annotate and Clear summaries, nothing to render, errors) are shown in
-a message box and written to the log.
+The map and region commands (Clear Annotations included) run as background
+tasks that report one rising percentage in the status bar and can be
+cancelled; a cancelled Annotate or Clear Annotations changes nothing. Annotate
+and Clear Annotations do not start while another of them is still changing
+the same view. Results that are not a report (Annotate and Clear summaries,
+nothing to render, errors) are shown in a message box and written to the log.
 
 ### Reading a Hilbert map
 
@@ -86,14 +102,14 @@ the map shows:
   unmapped part with its source offsets, its addresses (a link) and its first
   and last pixel, and those boundaries are outlined in the map (pixels along
   the edge are lightened or darkened; turn this off with
-  `byteatlas.drawBoundaries`).
+  `byte_atlas.drawBoundaries`).
 
 With the raw file as the source, source offsets are file offsets; parts of the
 file that no segment maps (headers, overlays, appended data) are listed as
 "not mapped". With the mapped segments, the segments are joined end to end, so
 the address gaps between them take no space in the image; the table gives
 each piece's address range. Zero-fill memory with no file bytes behind it
-(`.bss`) is left out unless `byteatlas.includeUnbacked` is on, in which case it
+(`.bss`) is left out unless `byte_atlas.includeUnbacked` is on, in which case it
 is drawn in dark purple.
 
 Pixels without data are transparent in the report (they show the report
@@ -102,24 +118,27 @@ transparency.
 
 ## Settings
 
-All settings are in the **Byte Atlas** group. They are read when a command
-starts, with the current view passed as the settings resource.
+All settings are in the **Byte Atlas** group (`byte_atlas`). They are read
+when a command starts, with the current view passed as the settings resource.
+Byte Atlas 1.0.0 named them `byteatlas.<name>`; each setting lists its old
+name in Binary Ninja's `aliases` property (the schema field for the old keys
+of a renamed setting), so values saved under the old names carry over.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `byteatlas.hilbertOrder` | 9 | The image is 2^order pixels wide and high (1 to 10; 9 gives 512 x 512). |
-| `byteatlas.entropyWindow` | 256 | Bytes around each pixel used for its entropy (16 to 65536). |
-| `byteatlas.source` | `file` | `file`: the raw file contents, including headers and overlays. `view`: the mapped segments, joined in address order. Used by the whole-view maps and the region commands. |
-| `byteatlas.maxBytes` | 67108864 (64 MiB) | Maps of larger sources are computed from evenly spaced samples covering the whole source, reading about this many bytes (4096 to 4294967296). Entropy samples are never shorter than 256 bytes (or the entropy window, if shorter), so entropy maps may read more (see below). Region scans always read every byte. |
-| `byteatlas.includeUnbacked` | off | Also draw zero-fill memory (such as `.bss`) of the mapped segments and selections, in its own colour. |
-| `byteatlas.drawBoundaries` | on | Outline sections, segments and unmapped parts in Hilbert maps. |
-| `byteatlas.classBlend` | off | In byte-class maps with several bytes per pixel, mix the class colours by their share instead of showing the most common class. |
-| `byteatlas.saveImages` | off | Ask for a file name and also save every image as a PNG file. |
-| `byteatlas.regionBlockSize` | 1024 | Block length, in bytes, used by the region commands (64 to 1048576). |
-| `byteatlas.regionThreshold` | 7.2 | Blocks scoring at least this much (0 to 8) form high-entropy regions; random data scores 8.0 at any block size (see below). |
-| `byteatlas.regionMergeGap` | 0 | Join runs separated by at most this many low-entropy blocks into one region (0 to 64). |
-| `byteatlas.regionLimit` | 1000 | The region commands list or annotate at most this many regions (1 to 100000). |
-| `byteatlas.annotateTags` | on | Annotate also adds a "High Entropy" data tag at every region start, so the regions are listed in the Tags sidebar. |
+| `byte_atlas.hilbertOrder` | 9 | The image is 2^order pixels wide and high (1 to 10; 9 gives 512 x 512). |
+| `byte_atlas.entropyWindow` | 256 | Bytes around each pixel used for its entropy (16 to 65536). |
+| `byte_atlas.source` | `file` | `file`: the raw file contents, including headers and overlays. `view`: the mapped segments, joined in address order. Used by the whole-view maps and the region commands. |
+| `byte_atlas.maxBytes` | 67108864 (64 MiB) | Maps of larger sources are computed from evenly spaced samples covering the whole source, reading about this many bytes (4096 to 4294967296). Entropy samples are never shorter than 256 bytes (or the entropy window, if shorter), so entropy maps may read more (see below). Region scans always read every byte. |
+| `byte_atlas.includeUnbacked` | off | Also draw zero-fill memory (such as `.bss`) of the mapped segments and selections, in its own colour. |
+| `byte_atlas.drawBoundaries` | on | Outline sections, segments and unmapped parts in Hilbert maps. |
+| `byte_atlas.classBlend` | off | In byte-class maps with several bytes per pixel, mix the class colours by their share instead of showing the most common class. |
+| `byte_atlas.saveImages` | off | Ask for a file name and also save every image as a PNG file. |
+| `byte_atlas.regionBlockSize` | 1024 | Block length, in bytes, used by the region commands (64 to 1048576). |
+| `byte_atlas.regionThreshold` | 7.2 | Blocks scoring at least this much (0 to 8) form high-entropy regions; random data scores 8.0 at any block size (see below). |
+| `byte_atlas.regionMergeGap` | 0 | Join runs separated by at most this many low-entropy blocks into one region (0 to 64). |
+| `byte_atlas.regionLimit` | 1000 | The region commands list or annotate at most this many regions (1 to 100000). |
+| `byte_atlas.annotateTags` | on | Annotate also adds a "High Entropy" data tag at every region start, so the regions are listed in the Tags sidebar. |
 
 Out-of-range values are clamped to these limits.
 
@@ -128,7 +147,7 @@ Out-of-range values are clamped to these limits.
 - **Layout.** An image of order k is n = 2^k pixels square. Every pixel covers
   ceil(length / n^2) bytes (at least one): chunk i is drawn at position i of
   the Hilbert curve.
-- **Large sources.** When the source is longer than `byteatlas.maxBytes`, each
+- **Large sources.** When the source is longer than `byte_atlas.maxBytes`, each
   pixel is computed from maxBytes / pixels bytes taken from the middle of its
   chunk, so the map still covers the whole source; the report says so. In
   entropy maps a sample is never shorter than min(window, 256) bytes, because
@@ -151,17 +170,17 @@ Out-of-range values are clamped to these limits.
   corresponding bits per byte.
 - **Byte class.** The most common class among the chunk's bytes; ties go to
   the lower class in the order zero, printable, control, high, 0xFF. With
-  `byteatlas.classBlend` the class colours are mixed by their share.
+  `byte_atlas.classBlend` the class colours are mixed by their share.
 - **Byte value.** The mean byte value of the chunk as a grey level.
 - **Byte-pair map.** For every adjacent pair (a, b) the pixel in row a and
   column b is black when the pair never occurs, otherwise on a black, red,
   yellow, white ramp of log(1 + count) / log(1 + highest count). Each byte
   value is 2 x 2 pixels in the report, with labels every 0x20. Sources larger
-  than `byteatlas.maxBytes` are counted in evenly spaced samples.
+  than `byte_atlas.maxBytes` are counted in evenly spaced samples.
 
 ## High-entropy regions
 
-The region commands scan the source chosen by `byteatlas.source`: with `file`
+The region commands scan the source chosen by `byte_atlas.source`: with `file`
 (the default) the whole raw file, so packed or encrypted overlays and data
 appended after the last segment are found too; regions in file bytes that no
 segment maps are listed by file offset and cannot be annotated. With `view`
@@ -169,15 +188,15 @@ only the mapped segments are scanned, and the report says how many file bytes
 were left out. Every section, segment or unmapped part is scanned on its own,
 so a region never spans two of them, and every byte is read (in pieces).
 
-Each part is cut into blocks of `byteatlas.regionBlockSize` bytes. A block's
+Each part is cut into blocks of `byte_atlas.regionBlockSize` bytes. A block's
 score is its entropy scaled so that random data scores 8.0 whatever the block
 size (8 x entropy / expected entropy of random data of that length), so the
 default threshold of 7.2 (90% of random) works for every block size: random
 bytes measure about 7.8 bits per byte in 1024-byte blocks and only about 7.2
 in 256-byte blocks, but both score 8.0. A trailing block shorter than half a
 block is scored together with the block before it. Every maximal run of blocks
-scoring at least `byteatlas.regionThreshold` (with up to
-`byteatlas.regionMergeGap` low blocks inside) that spans at least one block
+scoring at least `byte_atlas.regionThreshold` (with up to
+`byte_atlas.regionMergeGap` low blocks inside) that spans at least one block
 length is a region. Its outer edges are then moved from the block boundary to
 the byte where the entropy changes most sharply; next to zero or 0xFF padding
 the edge is exact.
@@ -203,17 +222,23 @@ uncompressed (under 5 bits per byte) yields none.
 Annotate writes one line starting with `Byte Atlas: high-entropy region` at the
 start of each mapped region, for example
 `Byte Atlas: high-entropy region [0x405000, 0x409e20) (end exclusive; 20,000 bytes, mean 7.81 bits/byte, peak 7.84); likely encrypted or random (uniform byte frequencies)`,
-adds a "High Entropy" tag with the same text (`byteatlas.annotateTags`), and
-records the addresses in the view's metadata under
-`byte_atlas.annotated_addresses`. Running it again replaces those lines and
+adds a "High Entropy" tag with the same text (`byte_atlas.annotateTags`), and
+records the addresses in the view's metadata under `byte_atlas.state`
+(versioned JSON; the `byte_atlas.annotated_addresses` list written by Byte
+Atlas 1.0.0 is still read, so those annotations can be cleared or replaced).
+Running it again replaces those lines and
 tags and removes them from addresses that are no longer region starts, so the
 view always shows the latest result; a message box says how many were added,
-updated and removed. Everything happens in one undoable action.
+updated and removed. Everything happens in one undoable action. Missing or
+damaged state is treated as empty; state written by a newer Byte Atlas is
+left untouched, and Annotate and Clear Annotations then change nothing and say
+so.
 
 ## Limitations
 
-- Pure Python. Memory stays bounded (data is read in pieces of at most a few
-  MiB), but time grows with the bytes read: on the development machine
+- Pure Python. Memory stays bounded (data is read in pieces of at most 4 MiB,
+  or 16 MiB for an entropy window), but time grows with the bytes read: on the
+  development machine
   (Python 3.14, Windows 11), 64 MiB of random data took roughly 3-5 s for an
   entropy map at order 9, under 1 s for a byte-class or byte-value map, 5-10 s
   for a byte-pair map and about 3-4 s for a region scan; expect different
@@ -228,22 +253,94 @@ updated and removed. Everything happens in one undoable action.
   (`tests/fake_binaryninja`) whose signatures are compared with the API
   sources of a local Binary Ninja installation when one is found. They do not
   drive a live Binary Ninja UI, so how the report view displays the embedded
-  images and tooltips is not covered by them.
+  images and tooltips is not covered by them. How Binary Ninja carries
+  settings over through the `aliases` of the renamed settings is modelled by
+  the stub (as Binary Ninja 6.0 behaves), not tested against Binary Ninja
+  itself.
+
+## Prior art
+
+Byte Atlas brings a few well-established ideas into Binary Ninja. It owes
+those ideas to the projects below, with sincere thanks to their authors for
+developing them and sharing them so openly:
+
+- [binvis.io](https://binvis.io/) and [scurve](https://github.com/cortesi/scurve)
+  by Aldo Cortesi showed how to draw a binary file along a Hilbert curve,
+  coloured by byte class or by entropy; his
+  [entropy visualisation post](https://corte.si/posts/visualisation/entropy/)
+  explains the approach that the maps here follow. binvis.io is a web tool that
+  states no licence; scurve continues as the MIT-licensed
+  [spacecurve](https://github.com/cortesi/spacecurve).
+- [Cantor Dust](https://github.com/Battelle/cantordust) by Battelle
+  (Apache-2.0), a binary visualisation tool, now a Ghidra plugin, that also
+  lays bytes out on a Hilbert curve.
+- [Veles](https://github.com/codilime/veles) by CodiLime (Apache-2.0,
+  archived), a binary data analysis and visualisation tool.
+- [ent](https://www.fourmilab.ch/random/) by John Walker (public domain), which
+  tests byte sequences with entropy, chi-square and serial-correlation
+  measures; the region report's chi-square hint and serial correlation follow
+  its example.
+- [binwalk](https://github.com/ReFirmLabs/binwalk) by ReFirm Labs (MIT), whose
+  entropy analysis (`binwalk -E`) plots entropy against offset, as the region
+  report's entropy profile does.
+
+Each of these tools offers much more than Byte Atlas does. Byte Atlas is a
+modest, partial helper that makes some of their ideas available inside Binary
+Ninja.
+
+No code from these projects is used; this implementation follows the public
+documentation of the methods: David Hilbert's published construction of the
+curve, the PNG specification (W3C), and the textbook definitions of Shannon
+entropy, the chi-square test and the incomplete gamma function (as given in
+the NIST Digital Library of Mathematical Functions).
+
+Byte Atlas is not affiliated with or endorsed by any of these projects or
+their authors.
 
 ## Development
 
-Run the tests from the repository root:
+The tests need Python 3.10 or newer and pytest. CI runs them on Linux, Windows
+and macOS with Python 3.10 to 3.13; to run exactly what CI runs, from the
+repository root:
 
 ```
-python -m pytest tests/
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
 ```
 
-They need Python 3.10 or newer and pytest; when Pillow is installed it is used
-for extra cross-checks of the PNG files. Known-answer vectors come from OEIS
-A059252 and A059253 (Hilbert curve coordinates), Rosetta Code's "Entropy" task,
-the standard CRC-32 check value, and PngSuite (`tests/data/pngsuite`, see its
-`PROVENANCE.md`).
+The last command fails when the line and branch coverage of `byte_atlas/core/`
+is below 90 % (`fail_under` in `pyproject.toml`). When Pillow is installed it
+is used for extra cross-checks of the PNG files. The tests generate all of
+their data themselves: PNG files are built from the PNG specification, the
+Hilbert curve is compared with an independent construction (a turtle
+following the curve's L-system), and the expected entropy, CRC-32 and
+incomplete gamma values are computed from their definitions. The repository
+bundles no third-party test files.
+
+Optional environment variables:
+
+| Variable | Effect |
+|---|---|
+| `BN_INSTALL_DIR` | Binary Ninja installation directory for `tests/test_api_conformance.py`, which compares the stub API with that installation's Python API sources and checks that no message or documentation text of them appears in the plugin or the stub. Without it the usual install locations are tried; the test is skipped when no installation is found (always on CI). |
 
 ## License
 
-MIT License. Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+Two parts of this repository rely on material that Vector 35 publishes, with
+thanks; neither is part of the plugin itself:
+
+* `.github/workflows/release.yml` is the release workflow of
+  [Vector35/sample_plugin](https://github.com/Vector35/sample_plugin) (MIT
+  License), copied unmodified as its header invites. Its notice is in
+  `.github/PROVENANCE.md`.
+* The stand-in in `tests/fake_binaryninja/` was written for these tests and
+  contains no code of Binary Ninja, but it repeats the names, signatures and
+  enumeration values of the Binary Ninja Python API
+  ([Vector35/binaryninja-api](https://github.com/Vector35/binaryninja-api),
+  MIT License, Copyright (c) 2015-2026 Vector 35 Inc) so that the tests can
+  run without Binary Ninja. Its notice is in
+  `tests/fake_binaryninja/PROVENANCE.md`.
+
+No other third-party code or data is included.
+
+MIT, see [LICENSE](LICENSE).
