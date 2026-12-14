@@ -3,9 +3,11 @@
 Entropy alone cannot separate the two: both score close to 8 bits per byte.
 As in John Walker's ``ent``, the chi-square test of the byte histogram
 against a uniform distribution does: good ciphertext and random data give a
-p-value well inside (0.01, 0.99), while compressed data, whose byte
-frequencies are slightly but consistently uneven, fails it once a few
-kilobytes are tested.  The lag-1 serial correlation (Pearson correlation of
+p-value well inside (0.01, 0.99), while most compressed data (zlib, bzip2),
+whose byte frequencies are slightly but consistently uneven, fails it once a
+few kilobytes are tested.  Entropy-coded compression such as LZMA (xz, 7z,
+UPX --lzma) is the exception: its byte frequencies are uniform too, so it
+passes the test like ciphertext does, and the verdict says so.  The lag-1 serial correlation (Pearson correlation of
 each byte with the next) is about 0 for random data.
 """
 
@@ -151,7 +153,7 @@ def verdict(size: int, p_value: float) -> str:
         return "likely compressed (byte frequencies are not uniform)"
     if p > HIGH_P:
         return "too even for random data (a table or counter?)"
-    return "likely encrypted or random (uniform byte frequencies)"
+    return "likely encrypted or random, or LZMA-style compressed (uniform byte frequencies)"
 
 
 @dataclass(frozen=True)

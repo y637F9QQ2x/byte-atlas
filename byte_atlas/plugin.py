@@ -8,6 +8,7 @@ import math
 import os
 import secrets
 import shutil
+import stat
 import threading
 import traceback
 from collections import OrderedDict
@@ -57,6 +58,9 @@ DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 MESSAGE_TITLE = "Byte Atlas"
 #: Most views whose last image is remembered for Save Last Image As... and Go to Pixel...
 MAX_REMEMBERED = 16
+#: Byte Atlas settings do not affect analysis, so they are kept out of the scopes Binary Ninja snapshots
+#: into a view (Resource) when a file is first opened; later User changes then apply to every view.
+_NOT_PROJECT_OR_RESOURCE = ("SettingsProjectScope", "SettingsResourceScope")
 
 _SCHEMA: Tuple[Tuple[str, Dict[str, Any]], ...] = (
     (
@@ -170,6 +174,7 @@ _SCHEMA: Tuple[Tuple[str, Dict[str, Any]], ...] = (
             "default": regions.DEFAULT_THRESHOLD,
             "minValue": 0,
             "maxValue": 8,
+            "precision": 2,
             "description": "Blocks scoring at least this much form high-entropy regions. The score is the entropy "
             "scaled so that random data scores 8.0 at any block size (random data measures only about 7.8 bits "
             "per byte in 1024-byte blocks and 7.2 in 256-byte blocks), so this does not need changing with the "
@@ -219,7 +224,8 @@ def _legacy_key(key: str) -> str:
 
 #: ``(key, properties)`` of every setting, as registered; each lists its 1.0.0 key under ``aliases``.
 SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = tuple(
-    (key, {**properties, "aliases": [_legacy_key(key)]}) for key, properties in _SCHEMA
+    (key, {**properties, "aliases": [_legacy_key(key)], "ignore": list(_NOT_PROJECT_OR_RESOURCE)})
+    for key, properties in _SCHEMA
 )
 #: New key -> the key Byte Atlas 1.0.0 used for the same setting.
 LEGACY_KEYS: Mapping[str, str] = MappingProxyType({key: _legacy_key(key) for key, _ in _SCHEMA})
@@ -272,7 +278,7 @@ def _flag(settings: Any, key: str, resource: Any) -> bool:
 
 
 def load_config(bv: Any = None) -> Config:
-    """Read the settings (per-view overrides included); out-of-range values are clamped."""
+    """Read the settings; out-of-range values are clamped."""
     settings = binaryninja.Settings()
     source = adapter.SOURCE_FILE
     try:
@@ -319,10 +325,16 @@ _LAST_LOCK = threading.Lock()
 
 
 def _view_key(bv: Any) -> Any:
+    """The view's key: every view of one file (Raw, PE, ...) shares the session, so the view type is added."""
     try:
-        return ("session", int(bv.file.session_id))
+        session = int(bv.file.session_id)
     except Exception:
         return ("object", id(bv))
+    try:
+        view_type = str(bv.view_type)
+    except Exception:
+        view_type = ""
+    return ("session", session, view_type)
 
 
 def _remember(bv: Any, image: LastImage) -> None:
@@ -463,7 +475,16 @@ def _discard_temporary(path: str) -> None:
     moments before, so no other file (and never the user's target) can be
     removed here.
     """
+    try:
+        os.unlink(path)
+        return
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    # Windows refuses to delete a read-only file; the bits came from the target through copymode
     with contextlib.suppress(OSError):
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
         os.unlink(path)
 
 
@@ -754,14 +775,15 @@ def annotate_high_entropy_regions(bv: Any) -> _Job:
 
     def work(progress: Callable[[int, int], bool]) -> Optional[str]:
         source = adapter.collect(bv, config.source)
-        scan, rows, _ = _scan(bv, config, source, progress, with_profile=False)
+        scan, rows, _ = _scan(bv, config, source, subrange(progress, 0, 900, 1000), with_profile=False)
         entries = []
         for row in rows:
             if row.address is not None:
                 region = regions.Region(row.address, row.region.length, row.region.mean_entropy,
                                         row.region.peak_entropy)
                 entries.append((region, row.stats.verdict if row.stats is not None else ""))
-        result = adapter.annotate_regions(bv, entries, tags=config.annotate_tags)
+        result = adapter.annotate_regions(bv, entries, tags=config.annotate_tags,
+                                          progress=subrange(progress, 900, 1000, 1000))
         parts = [f"Found {len(rows):,} high-entropy region{'s' if len(rows) != 1 else ''} in {source.label}."]
         parts.append(f"Comments: {result.added:,} added, {result.updated:,} updated, {result.removed:,} stale "
                      "removed" + (f"; {result.tagged:,} tagged \"{adapter.TAG_TYPE}\"" if config.annotate_tags else "")

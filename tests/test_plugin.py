@@ -855,3 +855,134 @@ def test_rejected_settings_are_logged(plugin, bn, monkeypatch):
     plugin._register_settings()
     warnings = [text for level, text, _ in bn.LOG if level == "warn"]
     assert len(warnings) == len(plugin.SETTINGS)
+
+
+# -- settings schema: fractional values, scopes ---------------------------------------------------
+
+
+def test_fractional_number_settings_have_a_precision(plugin):
+    for key, properties in plugin.SETTINGS:
+        if properties["type"] != "number":
+            continue
+        values = [properties["default"], properties["minValue"], properties["maxValue"]]
+        if any(float(value) != int(value) for value in values) or key == "byte_atlas.regionThreshold":
+            precision = properties.get("precision")
+            assert isinstance(precision, int) and not isinstance(precision, bool) and precision >= 1, key
+            assert round(properties["default"], precision) == properties["default"], key
+
+
+def test_settings_stay_out_of_the_project_and_resource_scopes(plugin, bn):
+    for key, properties in plugin.SETTINGS:
+        assert set(properties["ignore"]) == {"SettingsProjectScope", "SettingsResourceScope"}, key
+    registered = bn.Settings()
+    for key, _ in plugin.SETTINGS:
+        assert registered.contains(key)
+
+
+# -- remembered images belong to one view of a file, not to every view sharing its session --------
+
+
+def test_remembered_images_are_kept_per_view_type(plugin, bn):
+    pe = _view(bn, raw=bytes(0x200) + random_bytes(seeded(150), 3000))
+    raw = pe.file.raw
+    raw._file = pe.file  # every view of one file shares its FileMetadata (and session id)
+    assert raw.view_type == "Raw" and pe.view_type != raw.view_type
+    assert plugin.render_hilbert_map(pe, "entropy").outcome == "done"
+    assert plugin.last_image(pe) is not None and plugin._pixel_is_valid(pe) is True
+    assert plugin.last_image(raw) is None and plugin._pixel_is_valid(raw) is False
+    assert plugin._saved_is_valid(raw) is False
+    assert plugin.go_to_pixel(raw) is None and not pe.file.navigations
+
+    def closed(self):
+        raise RuntimeError("closed")
+
+    class NoType(bn.BinaryView):
+        view_type = property(closed, lambda self, value: None)
+
+    assert plugin._view_key(NoType(b"x"))[2] == ""
+
+
+# -- a read-only target leaves no temporary file behind ----------------------------------------------
+
+
+def test_failed_save_over_a_read_only_target_removes_its_temporary_file(plugin, tmp_path, monkeypatch):
+    target = tmp_path / "x.png"
+    target.write_bytes(b"old")
+    os.chmod(target, stat.S_IREAD)
+    real_unlink = os.unlink
+
+    def windows_unlink(path, *args, **kwargs):  # Windows refuses to delete a read-only file
+        if not os.stat(path).st_mode & stat.S_IWRITE:
+            raise PermissionError(13, "Access is denied", path)
+        return real_unlink(path, *args, **kwargs)
+
+    def refused(source, destination):
+        raise PermissionError(13, "Access is denied", destination)
+
+    monkeypatch.setattr(os, "unlink", windows_unlink)
+    monkeypatch.setattr(os, "replace", refused)
+    try:
+        for _ in range(3):
+            note = plugin._save(plugin._SaveTarget(str(target)), b"\x89PNG new")
+            assert note.startswith("Not saved: could not write")
+        assert _leftovers(tmp_path) == []
+        assert target.read_bytes() == b"old"
+    finally:
+        monkeypatch.undo()
+        os.chmod(target, stat.S_IREAD | stat.S_IWRITE)
+    plugin._discard_temporary(str(tmp_path / "missing.tmp"))  # an already removed file is no error
+
+
+# -- notes after Annotate and Show Report never fail a finished job ---------------------------------
+
+
+def test_annotate_and_report_succeed_when_the_file_layout_is_too_fragmented_for_a_map(plugin, bn):
+    _set(bn, "byte_atlas.source", "view")
+    count = 9000
+    bv = bn.BinaryView(segments=[(0x400000 + index, b"\x90", 2 * index) for index in range(count)],
+                       raw=bytes(2 * count))
+    job = plugin.annotate_high_entropy_regions(bv)
+    assert job.outcome == "done", job.error
+    assert f"{count:,} file bytes outside every segment" in _messages(bn)[-1]
+    report = plugin.show_high_entropy_regions(bv)
+    assert report.outcome == "done", report.error
+    assert bv.reports and any(f"{count:,} bytes of the file are outside every segment" in part
+                              for part in bv.reports[-1])
+
+
+# -- Annotate's writes are part of the job's progress and can be cancelled ----------------------------
+
+
+def test_annotate_writes_report_progress_and_can_be_cancelled(plugin, bn, monkeypatch):
+    rng = seeded(149)
+    data = b"".join(random_bytes(rng, 1024) + bytes(1024) for _ in range(40))
+    bv = bn.BinaryView(data, 0x1000, raw=data)
+    polls = []
+    real = adapter.annotate_regions
+
+    def spy(view, entries, **kwargs):
+        progress = kwargs["progress"]
+
+        def counting(done, total):
+            polls.append((done, total))
+            return progress(done, total)
+
+        return real(view, entries, **{**kwargs, "progress": counting})
+
+    monkeypatch.setattr(adapter, "annotate_regions", spy)
+    job = plugin.annotate_high_entropy_regions(bv)
+    assert job.outcome == "done" and len(bv.comments) == 40
+    assert polls[-1] == (40, 40) and len(polls) == 40
+    assert job.progress_history[-1].endswith("(100%)")
+    writing = [text for text in job.progress_history if int(text.rsplit("(", 1)[1].rstrip("%)")) > 90]
+    assert len(writing) >= 5  # the writes move the bar from 90% to 100%
+    comments, metadata = dict(bv.comments), dict(bv.metadata)
+    polls.clear()
+    stop = len(job.progress_history) - len(writing) // 2  # cancel in the middle of the writes
+    bn.BackgroundTaskThread.auto_cancel_after = stop
+    try:
+        cancelled = plugin.annotate_high_entropy_regions(bv)
+    finally:
+        bn.BackgroundTaskThread.auto_cancel_after = None
+    assert cancelled.outcome == "cancelled" and 0 < len(polls) < 40
+    assert bv.comments == comments and bv.metadata == metadata

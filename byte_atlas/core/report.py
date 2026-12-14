@@ -32,6 +32,7 @@ __all__ = [
     "MODE_TITLES",
     "MIN_DISPLAY",
     "MAX_SPAN_ROWS",
+    "MAX_REGION_ROWS",
     "LINK_PREFIX",
     "Fact",
     "Swatch",
@@ -59,6 +60,8 @@ MODE_TITLES: Mapping[str, str] = MappingProxyType({"entropy": "Entropy", "class"
 MIN_DISPLAY = 256
 #: Most rows of the "where the bytes come from" table.
 MAX_SPAN_ROWS = 64
+#: Most rows of the high-entropy region table (a larger table is too slow to lay out in the report view).
+MAX_REGION_ROWS = 2000
 #: Links in reports navigate the view that shows the report.
 LINK_PREFIX = "binaryninja://?expr="
 
@@ -663,14 +666,14 @@ def regions_report(
     if entries:
         md.append("| " + " | ".join(header) + " |")
         md.append("|---|---|---:|---|---|---|---:|---:|---:|---:|---|")
-        for entry in entries:
+        for entry in entries[:MAX_REGION_ROWS]:
             start, end, cells = _region_cells(entry)
             link = f"[{start}]({LINK_PREFIX}{entry.address:#x})" if entry.address is not None else _escape_markdown(start)
             md.append(f"| {link} | {_escape_markdown(end)} | " + " | ".join(_escape_markdown(cell) for cell in cells) + " |")
             text_rows.append([start, end] + cells)
         md.extend(["", "Ranges are half-open: the end is the first byte after the region. Chi-square p: the "
                    "chance that random data has byte frequencies at least this uneven (0.01 to 0.99 is typical of "
-                   "encrypted or random data, below 0.01 of compressed data). Serial correlation: of each byte with "
+                   "encrypted, random or LZMA-compressed data, below 0.01 of other compressed data). Serial correlation: of each byte with "
                    "the next, about 0 for random data."])
     else:
         md.append("No block reached the threshold.")
@@ -684,6 +687,9 @@ def regions_report(
             md.extend(["", "| Position | Source offset | Address |", "|---|---|---|"])
             md.extend(f"| {_escape_markdown(a)} | {_escape_markdown(b)} | {_escape_markdown(c)} |" for a, b, c in ticks)
     extra = list(notes)
+    if count > MAX_REGION_ROWS:
+        extra.insert(0, f"Only the first {MAX_REGION_ROWS:,} of the {count:,} regions are listed; Annotate marks "
+                        "every region start with a comment (and a tag listed in the Tags sidebar).")
     for note in extra:
         md.extend(["", _escape_markdown(note)])
     text = text_document(title, facts, notes=extra)

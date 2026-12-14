@@ -119,7 +119,10 @@ transparency.
 ## Settings
 
 All settings are in the **Byte Atlas** group (`byte_atlas`). They are read
-when a command starts, with the current view passed as the settings resource.
+when a command starts. They do not affect analysis, so they are kept out of
+the Project and Resource scopes (Binary Ninja would otherwise snapshot them
+into each view when a file is first opened, and later changes would not apply
+to it).
 Byte Atlas 1.0.0 named them `byteatlas.<name>`; each setting lists its old
 name in Binary Ninja's `aliases` property (the schema field for the old keys
 of a renamed setting), so values saved under the old names carry over.
@@ -207,8 +210,10 @@ section or segment, permissions, whether a function overlaps it, its mean and
 peak entropy in bits per byte, and the chi-square test of its byte frequencies
 against a uniform distribution (as in `ent`; regions over 4 MiB are tested on
 evenly spaced samples). A p-value between 0.01 and 0.99 is what encrypted or
-random data gives; compressed data has slightly uneven byte frequencies and
-gives a p-value below 0.01 once a few kilobytes are tested; above 0.99 the
+random data gives, and also LZMA-style compressed data (xz, 7z, UPX --lzma),
+whose byte frequencies are just as uniform; other compressed data (zlib,
+bzip2) has slightly uneven byte frequencies and gives a p-value below 0.01
+once a few kilobytes are tested; above 0.99 the
 frequencies are too even for chance (a table or a counter). Regions shorter
 than 1280 bytes are too short to tell. These are hints, not proof. Below the
 table, an entropy profile plots every block's entropy against its offset, with
@@ -221,7 +226,7 @@ uncompressed (under 5 bits per byte) yields none.
 
 Annotate writes one line starting with `Byte Atlas: high-entropy region` at the
 start of each mapped region, for example
-`Byte Atlas: high-entropy region [0x405000, 0x409e20) (end exclusive; 20,000 bytes, mean 7.81 bits/byte, peak 7.84); likely encrypted or random (uniform byte frequencies)`,
+`Byte Atlas: high-entropy region [0x405000, 0x409e20) (end exclusive; 20,000 bytes, mean 7.81 bits/byte, peak 7.84); likely encrypted or random, or LZMA-style compressed (uniform byte frequencies)`,
 adds a "High Entropy" tag with the same text (`byte_atlas.annotateTags`), and
 records the addresses in the view's metadata under `byte_atlas.state`
 (versioned JSON; the `byte_atlas.annotated_addresses` list written by Byte

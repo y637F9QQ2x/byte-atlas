@@ -428,3 +428,17 @@ def test_profile_ticks_of_tiny_and_empty_sources():
         report.profile_ticks([Span(0, 1, 0, 0, "x")])
     with pytest.raises(InputError):
         report.profile_ticks(one, 0)
+
+
+def test_regions_report_lists_a_bounded_number_of_rows():
+    count = report.MAX_REGION_ROWS + 500
+    found = tuple(Region(0x1000 + 0x100 * index, 0x80, 7.9, 7.95) for index in range(count))
+    markdown, text = report.regions_report("t", "src", 0x1000 + 0x100 * count, RegionScan(found, count, False),
+                                           1024, 7.2)
+    assert markdown.count("](binaryninja://?expr=") == report.MAX_REGION_ROWS
+    assert f"{count:,}" in markdown and f"first {report.MAX_REGION_ROWS:,} of the {count:,} regions" in text
+    last_listed = f"{0x1000 + 0x100 * (report.MAX_REGION_ROWS - 1):#x}"
+    first_hidden = f"{0x1000 + 0x100 * report.MAX_REGION_ROWS:#x}"
+    assert last_listed in markdown and first_hidden not in markdown and first_hidden not in text
+    small, _ = report.regions_report("t", "src", 0x2000, RegionScan(found[:3], 3, False), 1024, 7.2)
+    assert "are listed" not in small

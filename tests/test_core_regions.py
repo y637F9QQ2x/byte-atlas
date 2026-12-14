@@ -455,3 +455,40 @@ def test_block_score_with_a_known_expectation_is_bit_identical():
         assert regions.block_score(value, length, True, expected=top) == regions.block_score(value, length, True)
         assert regions.block_score(value, length, True) == reference
         assert entropy.relative_entropy(value, length, expected=top) == entropy.relative_entropy(value, length)
+
+
+# -- regions that reach either end of the data, edges further than one search radius -------
+
+
+def test_refined_edges_are_exact_when_the_region_reaches_either_end_of_the_data():
+    payload = random_bytes(seeded(146), 50000)
+    for lead, tail in ((100, 100), (300, 300), (1500, 40), (0, 40), (40, 0)):
+        for fill in (0x00, 0xFF):
+            data = bytes([fill]) * lead + payload + bytes([fill]) * tail
+            (region,) = regions.find_regions(data, block=1024, relative=True, refine=True).regions
+            expected_start = lead + (1 if lead and payload[0] == fill else 0)
+            expected_end = lead + len(payload) - (1 if tail and payload[-1] == fill else 0)
+            assert (region.start, region.end) == (expected_start, expected_end), (lead, tail, fill)
+
+
+def test_trimming_at_the_ends_keeps_short_runs_and_unrefined_scans():
+    payload = random_bytes(seeded(147), 8192)
+    data = bytes(15) + payload + bytes(15)  # runs shorter than 16 bytes may be data, so they stay
+    (region,) = regions.find_regions(data, block=1024, relative=True, refine=True).regions
+    assert (region.start, region.end) == (0, len(data))
+    padded = bytes(100) + payload + bytes(100)
+    (plain,) = regions.find_regions(padded, block=1024, relative=True).regions
+    assert (plain.start, plain.end) == (0, len(padded))  # only refine moves edges
+    assert regions._trim_fill(regions.bytes_reader(bytes(64)), 0, 0, 64, 1024, True) == 0  # all one value
+
+
+def test_far_edge_stops_after_a_bounded_number_of_searches(monkeypatch):
+    calls = []
+
+    def always_on_the_limit(read, offset, size, edge, width, rising, poll=None):
+        calls.append(edge)
+        return regions._edge_bounds(size, edge, width)[2]
+
+    monkeypatch.setattr(regions, "_edge", always_on_the_limit)
+    moved = regions._far_edge(regions.bytes_reader(bytes(1 << 20)), 0, 1 << 20, 4096, 1024, False)
+    assert len(calls) == regions._EDGE_HOPS and moved == 4096 + regions._EDGE_HOPS * 1024

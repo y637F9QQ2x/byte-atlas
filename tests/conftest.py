@@ -35,10 +35,14 @@ assert os.path.dirname(os.path.dirname(os.path.abspath(binaryninja.__file__))) =
 
 @pytest.fixture(autouse=True)
 def _fresh_fake_binaryninja():
-    """Reset everything the fake API records, around every test."""
+    """Reset everything the fake API records (and what the adapter remembers per view), around every test."""
+    from byte_atlas import bn_adapter
+
     binaryninja._reset()
+    bn_adapter._LEGACY.clear()
     yield
     binaryninja._reset()
+    bn_adapter._LEGACY.clear()
 
 
 @pytest.fixture

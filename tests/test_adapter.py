@@ -673,3 +673,205 @@ def test_sections_and_segments_past_the_limits_are_noted(bn, monkeypatch):
     assert "The view has 3 segments; only the first 2 are used." in view.notes and view.length == 32
     note = "The view has 6 sections; only the first 4 name the pieces of the map."
     assert adapter.view_source(bv).notes.count(note) == 1
+
+
+# -- the Raw view behind a fresh wrapper, fragmented file layouts ----------------------------
+
+
+def _raw_view_class(bn, equal_wrappers):
+    class RawWrapper(bn.BinaryView):
+        """A Raw view as the real API shows it: no segments, and ``file.raw`` a new wrapper on every access."""
+
+        @property
+        def segments(self):
+            return []
+
+        def __eq__(self, other):  # the real BinaryView compares handles
+            return equal_wrappers and isinstance(other, RawWrapper) and other._memory is self._memory
+
+        __hash__ = object.__hash__
+
+    return RawWrapper
+
+
+def test_file_source_of_a_raw_view_reached_through_a_new_wrapper_maps_every_byte(bn):
+    import copy
+
+    data = random_bytes(seeded(142), 0x3000)
+    for equal_wrappers, view_type in ((True, "Mapped"), (False, "Raw")):
+        raw = _raw_view_class(bn, equal_wrappers)(data, 0, view_type=view_type)
+        raw._file._raw = copy.copy(raw)
+        assert raw.file.raw is not raw
+        assert adapter.is_raw_of(raw.file.raw, raw)
+        source = adapter.file_source(raw)
+        assert _spans(source) == [(0, 0x3000, 0, 0, "file", False)]
+        assert adapter.unmapped_file_bytes(raw) == 0
+        assert source.reader(0x100, 16) == data[0x100:0x110]
+    other = bn.BinaryView(data, 0x400000)
+    assert not adapter.is_raw_of(object(), other)
+    assert not adapter.is_raw_of(_Broken(), _Broken())
+
+
+def _fragmented(bn, count=9000):
+    """Segments contiguous in memory whose file bytes are separated by one-byte gaps (2 * count file pieces)."""
+    return bn.BinaryView(segments=[(0x400000 + index, b"\x90", 2 * index) for index in range(count)],
+                         raw=bytes(2 * count))
+
+
+def test_unmapped_file_bytes_does_not_need_a_file_source_map(bn):
+    bv = _fragmented(bn)
+    with pytest.raises(InputError):
+        adapter.file_source(bv)  # too many separate pieces for a map
+    assert adapter.unmapped_file_bytes(bv) == 9000
+    pe, raw = _pe_like(bn)
+    expected = sum(span.length for span in adapter.file_source(pe).source_map.spans if span.address is None)
+    assert adapter.unmapped_file_bytes(pe) == expected == len(raw) - 0x1000 - 0x1000
+    overlapping = bn.BinaryView(segments=[(0x1000, bytes(0x100), 0), (0x2000, bytes(0x100), 0x80),
+                                          (0x3000, bytes(0x10), 0x20)], raw=bytes(0x400))
+    assert adapter.unmapped_file_bytes(overlapping) == 0x400 - 0x180
+    assert adapter.unmapped_file_bytes(bn.BinaryView(segments=[(0x1000, b"x", 0)], raw=b"")) == 0
+    assert adapter.unmapped_file_bytes(_Broken()) == 0
+
+
+# -- annotations restored by Edit > Undo (comments and tags come back, metadata does not) ------
+
+
+def _view_marks(bv):
+    return ({address: text for address, text in bv.comments.items() if annotations.MARKER in text},
+            {address: [tag.data for tag in found] for address, found in bv.tags.items() if found})
+
+
+def _undo(bv, saved):
+    """What Binary Ninja's undo restores: comments and tags, not metadata."""
+    comments, tags = saved
+    bv.comments = dict(comments)
+    bv.tags = {address: list(found) for address, found in tags.items()}
+
+
+def _save(bv):
+    return dict(bv.comments), {address: list(found) for address, found in bv.tags.items()}
+
+
+def test_clear_finds_annotations_that_undo_restored_without_the_state(bn):
+    bv = bn.BinaryView(bytes(0x1000))
+    bv.set_comment_at(0x100, "user note")
+    adapter.annotate_regions(bv, _entries(Region(0x100, 0x40, 7.9, 8.0), Region(0x200, 0x40, 7.9, 8.0)))
+    annotated = _save(bv)
+    assert adapter.clear_annotations(bv) == 2 and adapter.has_annotations(bv) is False
+    _undo(bv, annotated)  # Edit > Undo of Clear Annotations
+    assert adapter.STATE_KEY not in bv.metadata
+    assert adapter.has_annotations(bv) is True  # the restored tags enable Clear Annotations again
+    assert adapter.clear_annotations(bv) == 2
+    assert _view_marks(bv) == ({}, {}) and bv.comments == {0x100: "user note"}
+    assert adapter.has_annotations(bv) is False
+
+
+def test_annotate_replaces_annotations_that_undo_restored_without_the_state(bn):
+    bv = bn.BinaryView(bytes(0x1000))
+    adapter.annotate_regions(bv, _entries(Region(0x100, 0x40, 7.9, 8.0)))
+    first = _save(bv)
+    adapter.annotate_regions(bv, _entries(Region(0x300, 0x40, 7.9, 8.0)))
+    _undo(bv, first)  # the view shows run 1 again while the state still lists run 2
+    result = adapter.annotate_regions(bv, _entries(Region(0x500, 0x40, 7.9, 8.0)))
+    assert result.removed == 1
+    comments, tags = _view_marks(bv)
+    assert sorted(comments) == sorted(tags) == [0x500]
+    assert adapter.clear_annotations(bv) == 1 and _view_marks(bv) == ({}, {})
+
+
+def test_comment_only_annotations_restored_by_undo_are_cleared(bn):
+    bv = bn.BinaryView(bytes(0x1000))
+    adapter.annotate_regions(bv, _entries(Region(0x100, 0x40, 7.9, 8.0)), tags=False)
+    annotated = _save(bv)
+    assert adapter.clear_annotations(bv) == 1
+    _undo(bv, annotated)
+    bv.set_comment_at(0x200, "Byte Atlas: high-entropy region, quoted in a user note\nkept")
+    assert adapter.clear_annotations(bv) == 2
+    assert bv.comments == {0x200: "kept"}
+
+
+def test_view_scan_ignores_foreign_tags_and_unreadable_views(bn):
+    bv = bn.BinaryView(bytes(0x1000))
+    tag_type = bv.create_tag_type(adapter.TAG_TYPE, adapter.TAG_ICON)
+    bv.add_tag(0x40, adapter.TAG_TYPE, "a note of the user's own")
+    assert adapter.has_annotations(bv) is False and adapter._addresses_in_view(bv) == set()
+    bv.add_tag(0x80, adapter.TAG_TYPE, annotations.MARKER + " [0x80, 0x100)")
+    assert adapter._tagged_addresses(bv, tag_type) == {0x80} and adapter.has_annotations(bv) is True
+
+    class Odd(bn.BinaryView):
+        def tags_for_data_by_type(self, tag_type):
+            return [(0x10,), (0x20, object())]
+
+        @property
+        def address_comments(self):
+            raise RuntimeError("closed")
+
+    odd = Odd(bytes(0x100))
+    odd.create_tag_type(adapter.TAG_TYPE, adapter.TAG_ICON)
+    assert adapter._addresses_in_view(odd) == set()
+
+    class Failing(bn.BinaryView):
+        def tags_for_data_by_type(self, tag_type):
+            raise RuntimeError("closed")
+
+        def get_tag_type(self, name):
+            raise RuntimeError("closed")
+
+    assert adapter._tagged_addresses(Failing(b"x"), tag_type) == set()
+    assert adapter._our_tag_type(Failing(b"x")) is None
+    weird = bn.BinaryView(bytes(0x100))
+    weird.comments[-5] = annotations.MARKER
+    weird.comments[True] = annotations.MARKER
+    assert adapter._addresses_in_view(weird) == set()
+
+
+# -- Annotate's writes poll for cancellation; the 1.0.0 list is read once for menu checks -------
+
+
+def test_annotating_polls_progress_and_cancelling_reverts_everything(bn):
+    bv = bn.BinaryView(bytes(0x1000))
+    bv.set_comment_at(0x100, "user note")
+    adapter.annotate_regions(bv, _entries(Region(0x100, 0x40, 7.9, 8.0), Region(0x200, 0x40, 7.9, 8.0)))
+    before = (dict(bv.comments), json.loads(json.dumps(bv.metadata)), _view_marks(bv))
+    calls = []
+
+    def stop_after_three(done, total):
+        calls.append((done, total))
+        return len(calls) < 3
+
+    entries = _entries(*(Region(0x100 * index, 0x40, 7.9, 8.0) for index in range(3, 9)))
+    with pytest.raises(Cancelled):
+        adapter.annotate_regions(bv, entries, progress=stop_after_three)
+    assert calls == [(1, 8), (2, 8), (3, 8)]  # two stale addresses, then six new ones
+    assert (dict(bv.comments), json.loads(json.dumps(bv.metadata)), _view_marks(bv)) == before
+    seen = []
+    adapter.annotate_regions(bv, entries, progress=lambda done, total: seen.append((done, total)) or True)
+    assert seen[-1] == (8, 8) and len(seen) == 8
+
+
+def test_has_annotations_reads_the_legacy_list_once(bn):
+    reads = []
+
+    class Counting(bn.BinaryView):
+        def query_metadata(self, key):
+            reads.append(key)
+            return super().query_metadata(key)
+
+    bv = Counting(bytes(0x1000))
+    bv.metadata[adapter.ANNOTATION_KEY] = list(range(0x100, 0x200))
+    for _ in range(5):
+        assert adapter.has_annotations(bv) is True
+    assert reads.count(adapter.ANNOTATION_KEY) == 1
+    assert adapter.clear_annotations(bv) == 0  # nothing to strip, but the list is dropped and forgotten
+    assert adapter.ANNOTATION_KEY not in bv.metadata and adapter.has_annotations(bv) is False
+    bv.metadata[adapter.ANNOTATION_KEY] = [0x100]
+    assert adapter.has_annotations(bv) is True
+    assert adapter.annotate_regions(bv, []) == adapter.AnnotateResult(0, 0, 0, 0)
+    assert adapter.ANNOTATION_KEY not in bv.metadata and adapter.has_annotations(bv) is False
+    for index in range(adapter._MAX_LEGACY_CACHED + 5):
+        view = bn.BinaryView(b"x")
+        view.metadata[adapter.ANNOTATION_KEY] = [index]
+        assert adapter.has_annotations(view) is True
+    assert len(adapter._LEGACY) == adapter._MAX_LEGACY_CACHED
+    unnamed = _Broken()
+    assert adapter._cache_key(unnamed) is None and adapter.has_annotations(unnamed) is False

@@ -193,3 +193,15 @@ def test_long_stretches_are_sampled_and_progress_is_reported():
         statistics.randomness("reader", 0, 10)
     with pytest.raises(InputError):
         statistics.randomness(bytes_reader(data), 0, 10, progress=5)
+
+
+def test_uniform_verdict_does_not_claim_encryption_for_lzma_compressed_data():
+    import lzma
+
+    rng = random.Random(5)
+    words = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda".split()
+    packed = lzma.compress(" ".join(rng.choice(words) for _ in range(60000)).encode("ascii"))
+    stats = statistics.randomness(bytes_reader(packed), 0, len(packed))
+    assert statistics.LOW_P <= stats.p_value <= statistics.HIGH_P  # LZMA output passes the chi-square test
+    assert "LZMA" in stats.verdict and "compressed" in stats.verdict
+    assert "LZMA" in statistics.verdict(4096, 0.5)

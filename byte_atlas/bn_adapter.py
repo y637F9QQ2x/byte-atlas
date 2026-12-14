@@ -9,8 +9,10 @@ from __future__ import annotations
 import bisect
 import json
 import os
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Set, Tuple
 
 import binaryninja
 
@@ -198,6 +200,26 @@ def raw_view(bv: Any) -> Any:
             break
         view = parent
     return view
+
+
+def is_raw_of(raw: Any, bv: Any) -> bool:
+    """Whether ``bv`` is the Raw view ``raw`` (``raw_view(bv)``) itself.
+
+    The real ``FileMetadata.raw`` builds a new wrapper object on every access,
+    so identity is not enough: wrappers compare equal when they hold the same
+    view, and a Raw view reports the view type ``"Raw"``.
+    """
+    if raw is bv:
+        return True
+    try:
+        if bool(raw == bv):
+            return True
+    except Exception:
+        pass
+    try:
+        return str(bv.view_type) == "Raw"
+    except Exception:
+        return False
 
 
 def _perms(segment: Any) -> str:
@@ -407,8 +429,10 @@ def file_source(bv: Any) -> Source:
     label = f'file "{view_name(bv)}"'
     notes: List[str] = []
 
+    is_raw = is_raw_of(raw, bv)
+
     def pieces_for(label_sections: bool, limit_notes: Optional[List[str]] = None) -> List[Piece]:
-        if raw is bv:
+        if is_raw:
             return [(raw_start, size, raw_start, "file", "", False)] if size else []
         sections = _SectionIndex(_sections(bv, limit_notes) if label_sections else [])
         mapped = []
@@ -508,9 +532,31 @@ def collect(
 
 
 def unmapped_file_bytes(bv: Any) -> int:
-    """How many bytes of the raw file no segment of ``bv`` maps (headers, overlays, appended data)."""
-    source = file_source(bv)
-    return sum(span.length for span in source.source_map.spans if span.address is None)
+    """How many bytes of the raw file no segment of ``bv`` maps (headers, overlays, appended data).
+
+    Counted from the segments' file ranges, without building the file's
+    source map, so a layout too fragmented for a map still gets its count.
+    """
+    raw = raw_view(bv)
+    try:
+        size = max(0, int(raw.end) - int(raw.start))
+    except Exception:
+        return 0
+    if not size or is_raw_of(raw, bv):
+        return 0
+    ranges = []
+    for segment in _segments(bv):
+        length = min(segment.data_length, max(0, size - segment.data_offset))
+        if length > 0:
+            ranges.append((segment.data_offset, segment.data_offset + length))
+    ranges.sort()
+    covered = position = 0
+    for low, high in ranges:
+        low = max(low, position)
+        if low < high:
+            covered += high - low
+            position = high
+    return size - covered
 
 
 def _code_checker(bv: Any) -> Any:
@@ -668,8 +714,55 @@ def annotated_addresses(bv: Any) -> List[int]:
     return addresses
 
 
+def _our_tag_type(bv: Any) -> Any:
+    try:
+        return bv.get_tag_type(TAG_TYPE)
+    except Exception:
+        return None
+
+
+def _tagged_addresses(bv: Any, tag_type: Any) -> Set[int]:
+    """Addresses holding a data tag of ``tag_type`` whose text is a Byte Atlas line."""
+    try:
+        pairs = list(bv.tags_for_data_by_type(tag_type))
+    except Exception:
+        return set()
+    found: Set[int] = set()
+    for pair in pairs:
+        try:
+            address, tag = pair
+            if annotations.is_annotation(tag.data):
+                found.add(int(address))
+        except Exception:
+            continue
+    return found
+
+
+def _addresses_in_view(bv: Any) -> Set[int]:
+    """Addresses whose comment or data tags carry a Byte Atlas line, found in the view itself.
+
+    Binary Ninja's undo restores comments and tags but not metadata, so after
+    an Edit > Undo the stored state can miss annotations that are back in the
+    view; Annotate and Clear Annotations also visit the addresses found here.
+    """
+    found: Set[int] = set()
+    tag_type = _our_tag_type(bv)
+    if tag_type is not None:
+        found |= _tagged_addresses(bv, tag_type)
+    try:
+        comments = dict(bv.address_comments)
+    except Exception:
+        comments = {}
+    for address, text in comments.items():
+        if isinstance(text, str) and annotations.MARKER in text:
+            if any(annotations.is_annotation(line) for line in text.split("\n")):
+                found.add(address)
+    return {address for address in found
+            if isinstance(address, int) and not isinstance(address, bool) and 0 <= address <= MAX_ADDRESS}
+
+
 def _addresses_to_change(bv: Any) -> List[int]:
-    """The tracked addresses, before Annotate or Clear Annotations changes the view.
+    """The tracked addresses and those found carrying annotations, before Annotate or Clear changes the view.
 
     Raises :class:`InputError` for a state written by a newer Byte Atlas, so
     that state and the annotations it tracks are never overwritten or lost.
@@ -678,19 +771,73 @@ def _addresses_to_change(bv: Any) -> List[int]:
     if version > STATE_VERSION:
         raise InputError(f"{_newer_state_text(version)}; nothing was changed (use that version to change or "
                          "clear its annotations)")
-    return addresses
+    return sorted(set(addresses) | _addresses_in_view(bv))
+
+
+#: Most views remembered by :func:`has_annotations` as holding the 1.0.0 address list.
+_MAX_LEGACY_CACHED = 64
+_LEGACY: "OrderedDict[Any, bool]" = OrderedDict()
+_LEGACY_LOCK = threading.Lock()
+
+
+def _cache_key(bv: Any) -> Any:
+    """A key naming ``bv`` across wrapper objects (``None``: the view cannot be named, nothing is cached)."""
+    try:
+        return int(bv.file.session_id), str(getattr(bv, "view_type", ""))
+    except Exception:
+        return None
+
+
+def _forget_legacy(bv: Any) -> None:
+    key = _cache_key(bv)
+    with _LEGACY_LOCK:
+        _LEGACY.pop(key, None)
+
+
+def _has_metadata(bv: Any, key: str) -> bool:
+    try:
+        value = bv.query_metadata(key)
+    except Exception:  # KeyError when absent
+        return False
+    return isinstance(value, (str, list, tuple)) and len(value) > 0
+
+
+def _has_legacy_list(bv: Any) -> bool:
+    """Whether the 1.0.0 address list is stored; a present list is remembered per view.
+
+    Reading a stored list converts every element (up to 100,000) through the
+    API, too slow for a menu validity check run on the UI thread, so a list
+    found once is not read again.  Only Byte Atlas 1.0.0 wrote the list; this
+    version only removes it, in Annotate and Clear Annotations, which forget
+    the remembered answer (undo does not restore metadata).  An absent list
+    costs no conversion, so that answer is not remembered.
+    """
+    key = _cache_key(bv)
+    if key is not None:
+        with _LEGACY_LOCK:
+            if key in _LEGACY:
+                return True
+    present = _has_metadata(bv, ANNOTATION_KEY)
+    if present and key is not None:
+        with _LEGACY_LOCK:
+            _LEGACY[key] = present
+            _LEGACY.move_to_end(key)
+            while len(_LEGACY) > _MAX_LEGACY_CACHED:
+                _LEGACY.popitem(last=False)
+    return present
 
 
 def has_annotations(bv: Any) -> bool:
-    """Whether ``bv`` stores Byte Atlas annotation state (a cheap check for menu validity)."""
-    for key in (STATE_KEY, ANNOTATION_KEY):
-        try:
-            value = bv.query_metadata(key)
-        except Exception:  # KeyError when absent
-            continue
-        if isinstance(value, (str, list, tuple)) and len(value) > 0:
-            return True
-    return False
+    """Whether ``bv`` has Byte Atlas annotations to clear (a cheap check for menu validity).
+
+    True when annotation state is stored, or when data tags of
+    :data:`TAG_TYPE` carrying a Byte Atlas line are in the view (an undo of
+    Clear Annotations restores them but not the state).
+    """
+    if _has_metadata(bv, STATE_KEY) or _has_legacy_list(bv):
+        return True
+    tag_type = _our_tag_type(bv)
+    return tag_type is not None and bool(_tagged_addresses(bv, tag_type))
 
 
 def _drop_metadata(bv: Any, key: str) -> None:
@@ -736,8 +883,12 @@ def _strip(bv: Any, address: int) -> bool:
     return bool(_remove_tags(bv, address)) or changed
 
 
-def annotate_regions(bv: Any, entries: Sequence[Tuple[Region, str]], *, tags: bool = True) -> AnnotateResult:
+def annotate_regions(bv: Any, entries: Sequence[Tuple[Region, str]], *, tags: bool = True,
+                     progress: Optional[ProgressCallback] = None) -> AnnotateResult:
     """Annotate the start of every region, in one undoable transaction.
+
+    ``progress`` is polled after every address; cancelling reverts the whole
+    transaction and stores no state.
 
     ``entries`` holds ``(region, hint)`` pairs whose regions use virtual
     addresses.  Each start gets one comment line (existing comment text is
@@ -750,12 +901,18 @@ def annotate_regions(bv: Any, entries: Sequence[Tuple[Region, str]], *, tags: bo
         wanted.setdefault(region.start, annotations.region_comment(region, hint))
     tracked = set(_addresses_to_change(bv))
     if not wanted and not tracked:
+        _forget_legacy(bv)
         return AnnotateResult(0, 0, 0, 0)
     added = updated = removed = tagged = errors = 0
+    stale = sorted(tracked - set(wanted))
+    total = len(stale) + len(wanted)
+    done = 0
     with bv.undoable_transaction():
-        for address in sorted(tracked - set(wanted)):
+        for address in stale:
             if _strip(bv, address):
                 removed += 1
+            done += 1
+            tick(progress, done, total)
         if tags and wanted:
             try:
                 if bv.get_tag_type(TAG_TYPE) is None:
@@ -781,6 +938,8 @@ def annotate_regions(bv: Any, entries: Sequence[Tuple[Region, str]], *, tags: bo
                 except Exception as exc:
                     log_warn(f"could not tag {address:#x}: {exc}")
                     errors += 1
+            done += 1
+            tick(progress, done, total)
         if wanted:
             state = {"format": STATE_FORMAT, "version": STATE_VERSION,
                      "annotated": sorted(wanted)[:MAX_TRACKED_ADDRESSES]}
@@ -788,11 +947,14 @@ def annotate_regions(bv: Any, entries: Sequence[Tuple[Region, str]], *, tags: bo
         else:
             _drop_metadata(bv, STATE_KEY)
         _drop_metadata(bv, ANNOTATION_KEY)
+        _forget_legacy(bv)
     return AnnotateResult(added, updated, removed, tagged, errors)
 
 
 def clear_annotations(bv: Any, *, progress: Optional[ProgressCallback] = None) -> int:
-    """Remove every Byte Atlas comment line and tag recorded in the metadata; other comment text stays.
+    """Remove every Byte Atlas comment line and tag recorded in the metadata or found in the view.
+
+    Other comment text stays.
 
     Returns the number of addresses changed.  ``progress`` is polled between
     addresses; cancelling reverts the whole transaction.  A state written by
@@ -800,6 +962,7 @@ def clear_annotations(bv: Any, *, progress: Optional[ProgressCallback] = None) -
     """
     addresses = _addresses_to_change(bv)
     if not addresses:
+        _forget_legacy(bv)
         return 0
     removed = 0
     with bv.undoable_transaction():
@@ -809,6 +972,7 @@ def clear_annotations(bv: Any, *, progress: Optional[ProgressCallback] = None) -
             tick(progress, index + 1, len(addresses))
         _drop_metadata(bv, STATE_KEY)
         _drop_metadata(bv, ANNOTATION_KEY)
+        _forget_legacy(bv)
     return removed
 
 

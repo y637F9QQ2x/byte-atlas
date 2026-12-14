@@ -673,12 +673,15 @@ class BinaryView:
     by the segment's file offset and its full length (a length beyond the
     bytes is zero-fill, like ``.bss``); without it the view holds ``data`` at
     ``start`` as one segment.  ``raw`` (bytes) creates the view returned by
-    ``file.raw``; ``parent`` sets ``parent_view``.
+    ``file.raw`` (its ``view_type`` is ``"Raw"``); ``parent`` sets
+    ``parent_view``; ``view_type`` names the view type.
     """
 
     def __init__(self, data: bytes = b"", start: int = 0, *, filename: str = "sample.bin",
                  segments: Optional[List[Tuple[int, bytes]]] = None, raw: Optional[bytes] = None,
-                 parent: Optional["BinaryView"] = None, sections: Optional[List[Section]] = None) -> None:
+                 parent: Optional["BinaryView"] = None, sections: Optional[List[Section]] = None,
+                 view_type: str = "Mapped") -> None:
+        self.view_type = view_type
         if segments is None:
             segments = [(start, data)] if data else []
         layout = []
@@ -696,7 +699,7 @@ class BinaryView:
                           for address, blob, data_offset, length in layout]
         self._sections = {section.name: section for section in (sections or [])}
         self._empty_start = start
-        raw_view = BinaryView(raw, 0, filename=filename) if raw is not None else None
+        raw_view = BinaryView(raw, 0, filename=filename, view_type="Raw") if raw is not None else None
         self._file = FileMetadata(filename, raw_view)
         self._parent = parent
         self._functions: List[Function] = []
@@ -834,6 +837,13 @@ class BinaryView:
 
     def get_tags_at(self, addr: int, auto: Optional[bool] = None) -> List[Tag]:
         return list(self.tags.get(addr, []))
+
+    def tags_for_data_by_type(self, tag_type: TagType) -> List[Tuple[int, Tag]]:
+        return [(addr, tag) for addr, tags in sorted(self.tags.items()) for tag in tags if tag.type is tag_type]
+
+    @property
+    def address_comments(self) -> Dict[int, str]:
+        return dict(self.comments)
 
     def remove_user_data_tag(self, addr: int, tag: Tag) -> None:
         remaining = [item for item in self.tags.get(addr, []) if item is not tag]

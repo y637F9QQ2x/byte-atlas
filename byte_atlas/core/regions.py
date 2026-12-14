@@ -17,7 +17,11 @@ sample.
 ``merge_gap`` joins runs separated by at most that many low-scoring blocks
 (a small header or table inside a packed blob), and ``refine`` moves the
 outer edges of each region from block boundaries to the byte where the
-entropy changes most sharply (within one block of the boundary).
+entropy changes most sharply (searched within one block of the boundary, and
+further, a few blocks at most, while the sharpest change lies on the limit of
+the search).  A region that reaches the start or end of the data loses a
+leading or trailing run of at least 16 copies of one byte value (padding)
+found within one block of that end.
 
 Data is read through a reader callback in large pieces (see :mod:`.stream`),
 so sources of any size can be scanned with bounded memory.
@@ -65,6 +69,10 @@ MAX_GAP_BLOCKS = 64
 MAX_ADDRESS = (1 << 64) - 1
 #: An edge is only moved when the entropy on its two sides differs by at least this much (bits per byte).
 _MIN_EDGE_STEP = 1.0
+#: Most edge searches made for one edge whose best position keeps landing on the limit of the search.
+_EDGE_HOPS = 4
+#: Shortest run of one byte value that is trimmed as padding from a region reaching either end of the data.
+_MIN_FILL_RUN = 16
 
 
 @dataclass(frozen=True)
@@ -138,6 +146,13 @@ def _block_values(
         tick(progress, min(index * width, size), size)
 
 
+def _edge_bounds(size: int, edge: int, width: int) -> Tuple[int, int, int]:
+    """``(window, low, high)`` of the edge search around ``edge`` (see :func:`_edge`)."""
+    window = max(16, min(256, width // 4))
+    radius = min(width, (MAX_VALUES - window - 1) // 2)
+    return window, max(edge - radius, window), min(edge + radius, size - window)
+
+
 def _edge(
     read: Reader, offset: int, size: int, edge: int, width: int, rising: bool,
     poll: Optional[ProgressCallback] = None,
@@ -147,10 +162,7 @@ def _edge(
     The search reaches one block (at most what one window_entropies call may
     return) to each side; ``poll`` is the progress callback of that call.
     """
-    window = max(16, min(256, width // 4))
-    radius = min(width, (MAX_VALUES - window - 1) // 2)
-    low = max(edge - radius, window)
-    high = min(edge + radius, size - window)
+    window, low, high = _edge_bounds(size, edge, width)
     if low > high:
         return edge
     base = low - window
@@ -178,6 +190,48 @@ def _edge(
         while best > low and data[best - base - 1] == fill:
             best -= 1
     return best
+
+
+def _far_edge(
+    read: Reader, offset: int, size: int, edge: int, width: int, rising: bool,
+    poll: Optional[ProgressCallback] = None,
+) -> int:
+    """:func:`_edge`, searched again from its result while that lies on the limit of the search.
+
+    A run's block boundary can be more than one search radius from the real
+    edge (a short tail scored with the block before it makes the last block up
+    to 1.5 blocks long), so a result on the limit means the step may lie
+    further out.  At most :data:`_EDGE_HOPS` searches are made.
+    """
+    current = edge
+    for _ in range(_EDGE_HOPS):
+        moved = _edge(read, offset, size, current, width, rising, poll)
+        if moved == current:
+            break
+        _, low, high = _edge_bounds(size, current, width)
+        current = moved
+        if moved not in (low, high):
+            break
+    return current
+
+
+def _trim_fill(read: Reader, offset: int, low: int, high: int, width: int, leading: bool) -> int:
+    """``low`` (``leading``) or ``high`` moved past a run of one repeated byte value at that end of the region.
+
+    Only the first (last) ``min(width, high - low)`` bytes are examined; a run
+    shorter than :data:`_MIN_FILL_RUN`, or one filling all of them, leaves the
+    edge where it is.
+    """
+    span = min(width, high - low)
+    keep = low if leading else high
+    if span <= _MIN_FILL_RUN:
+        return keep
+    data = bytes(read_exact(read, offset + (low if leading else high - span), span))
+    fill = bytes([data[0] if leading else data[-1]])
+    run = span - len(data.lstrip(fill) if leading else data.rstrip(fill))
+    if run < _MIN_FILL_RUN or run >= span:
+        return keep
+    return low + run if leading else high - run
 
 
 class _Runs:
@@ -296,8 +350,14 @@ def scan_source(
         if refine:
             tick(progress, size, size)
             next_start = runs.found[index + 1][0] if index + 1 < len(runs.found) else size
-            new_low = _edge(read, start, size, low, width, True, poll) if low > 0 else low
-            new_high = _edge(read, start, size, high, width, False, poll) if high < size else high
+            if low > 0:
+                new_low = _far_edge(read, start, size, low, width, True, poll)
+            else:
+                new_low = _trim_fill(read, start, low, high, width, True)
+            if high < size:
+                new_high = _far_edge(read, start, size, high, width, False, poll)
+            else:
+                new_high = _trim_fill(read, start, low, high, width, False)
             new_low = max(new_low, previous_end)
             new_high = min(new_high, next_start)
             if new_low < new_high:
