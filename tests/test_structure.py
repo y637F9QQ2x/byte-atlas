@@ -289,10 +289,12 @@ def test_readme_documents_every_command_and_setting():
 
 def test_readme_credits_prior_art():
     prior_art = _section(_readme(), "## Prior art")
-    for name in ("binvis", "scurve", "Aldo Cortesi", "Cantor Dust", "Battelle", "Veles", "CodiLime", "ent",
-                 "John Walker", "binwalk", "ReFirm Labs"):
+    for name in ("binvis", "scurve", "Aldo Cortesi", "Cantor Dust", "Battelle", "Chris Domas", "Veles", "CodiLime",
+                 "ent", "John Walker", "binwalk", "ReFirm Labs", "Ghidra", "IDAtropy", "Triage Summary", "Feature Map",
+                 "Firmware Ninja", "BinaryView.get_entropy", "Vector 35", "Obfuscation Detection", "Tim Blazytko",
+                 "bin2hilbert.py", "lwerdna"):
         assert name in prior_art, name
-    for licence in ("MIT", "Apache-2.0", "public domain", "states no licence"):
+    for licence in ("MIT", "Apache-2.0", "GPL-2.0", "GPL-3.0", "public domain", "states no licence"):
         assert licence in prior_art, licence
     assert "No code from these projects is used; this implementation follows the public" in prior_art
     assert "not affiliated with or endorsed by" in prior_art

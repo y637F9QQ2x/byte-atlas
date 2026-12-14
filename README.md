@@ -260,9 +260,42 @@ so.
 
 ## Prior art
 
-Byte Atlas brings a few well-established ideas into Binary Ninja. It owes
-those ideas to the projects below, with sincere thanks to their authors for
-developing them and sharing them so openly:
+Byte Atlas follows well-established ideas, some of which Binary Ninja itself
+already offers. The work below developed these ideas or offers related
+features; it is listed here with sincere thanks to its authors, and in
+particular to those who shared their tools and write-ups so openly.
+
+In Binary Ninja itself:
+
+- The [Triage Summary](https://docs.binary.ninja/guide/index.html#triage-summary)
+  view includes an entropy map of the file, in which brighter areas have
+  higher entropy, and a click on the map navigates to that location. Vector 35
+  publishes the Python plugin that the view grew from as an example in
+  [Vector35/binaryninja-api](https://github.com/Vector35/binaryninja-api/tree/dev/python/examples/triage)
+  (MIT); it builds the map with `BinaryView.get_entropy`, which returns the
+  Shannon entropy of a range of bytes, optionally split into fixed-size
+  blocks.
+- The [Feature Map](https://docs.binary.ninja/guide/index.html#feature-map),
+  shown on the right of the main pane area, is a visual summary of the whole
+  binary, coloured by what analysis found there: code, strings, data
+  variables, imports and externs.
+- [Firmware Ninja](https://docs.binary.ninja/guide/firmwareninja.html#entropy-analysis),
+  part of the Ultimate edition, has a File Entropy analysis with an adjustable
+  block size that sorts the file-backed regions of a binary into code, data,
+  padding and compressed regions and can create sections from them.
+
+In the Binary Ninja community:
+
+- [Obfuscation Detection](https://github.com/mrphrazer/obfuscation_detection)
+  by Tim Blazytko (GPL-2.0), listed in the Extension Manager, includes a
+  Section Entropy helper that reports the entropy of every section as a hint
+  at packed, compressed or encrypted data.
+- [bin2hilbert.py](https://gist.github.com/lwerdna/736c5397f69bf0184e7219c88c3892cb),
+  a gist by Andrew Lamoureux (lwerdna) that states no licence, uses Binary
+  Ninja to find the functions of a binary and draws them as regions of a
+  Hilbert curve.
+
+Other tools:
 
 - [binvis.io](https://binvis.io/) and [scurve](https://github.com/cortesi/scurve)
   by Aldo Cortesi showed how to draw a binary file along a Hilbert curve,
@@ -271,31 +304,48 @@ developing them and sharing them so openly:
   explains the approach that the maps here follow. binvis.io is a web tool that
   states no licence; scurve continues as the MIT-licensed
   [spacecurve](https://github.com/cortesi/spacecurve).
-- [Cantor Dust](https://github.com/Battelle/cantordust) by Battelle
-  (Apache-2.0), a binary visualisation tool, now a Ghidra plugin, that also
-  lays bytes out on a Hilbert curve.
-- [Veles](https://github.com/codilime/veles) by CodiLime (Apache-2.0,
-  archived), a binary data analysis and visualisation tool.
+- [Cantor Dust](https://github.com/Battelle/cantordust), originally developed
+  by Chris Domas with funding from Battelle and now a Ghidra plugin by
+  Battelle (Apache-2.0), lays a file out along a space-filling curve (its
+  Metric Map) and draws byte pairs on a 256 x 256 grid (its 2-Tuple view), as
+  the byte-pair map here does.
+- [Veles](https://github.com/codilime/veles) by CodiLime (Apache-2.0; the
+  repository is archived), a binary data analysis and visualisation tool with
+  digram, layered digram and trigram views and an entropy minimap.
+- [Ghidra](https://github.com/NationalSecurityAgency/ghidra) by the National
+  Security Agency (Apache-2.0) can show an entropy overview bar on the right
+  side of its Listing, computed over 1024-byte chunks by default.
+- [IDAtropy](https://github.com/danigargu/IDAtropy) by Daniel García
+  (GPL-3.0), an IDA Pro plugin that draws entropy charts and byte histograms.
 - [ent](https://www.fourmilab.ch/random/) by John Walker (public domain), which
-  tests byte sequences with entropy, chi-square and serial-correlation
-  measures; the region report's chi-square hint and serial correlation follow
-  its example.
-- [binwalk](https://github.com/ReFirmLabs/binwalk) by ReFirm Labs (MIT), whose
+  tests byte sequences with entropy, chi-square, arithmetic mean, Monte Carlo
+  pi and serial-correlation measures; the region report's chi-square hint and
+  serial correlation follow its example.
+- [binwalk](https://github.com/ReFirmLabs/binwalk) by ReFirm Labs (MIT), which
+  identifies, and can extract, files embedded in other files, and whose
   entropy analysis (`binwalk -E`) plots entropy against offset, as the region
   report's entropy profile does.
 
-Each of these tools offers much more than Byte Atlas does. Byte Atlas is a
-modest, partial helper that makes some of their ideas available inside Binary
-Ninja.
+Inside Binary Ninja, Byte Atlas adds two-dimensional Hilbert-curve maps of the
+raw file, the mapped segments or a selection, coloured by entropy (corrected
+for the small-sample bias of short windows), by byte class or by byte value,
+with sections and segments outlined and tiles that link to addresses; a
+256 x 256 byte-pair map; and a report of high-entropy regions, including file
+overlays that no segment maps, with chi-square and serial-correlation hints.
+Annotate marks the start of every mapped region with a comment and, by
+default, a tag, as one undoable action. Most of the tools above do much more
+than Byte Atlas does; Byte Atlas is a modest, partial helper that adds some of
+these ideas to the features Binary Ninja already has.
 
 No code from these projects is used; this implementation follows the public
 documentation of the methods: David Hilbert's published construction of the
 curve, the PNG specification (W3C), and the textbook definitions of Shannon
-entropy, the chi-square test and the incomplete gamma function (as given in
-the NIST Digital Library of Mathematical Functions).
+entropy, the chi-square test, the serial correlation coefficient and the
+incomplete gamma function (as given in the NIST Digital Library of
+Mathematical Functions).
 
-Byte Atlas is not affiliated with or endorsed by any of these projects or
-their authors.
+Byte Atlas is not affiliated with or endorsed by Vector 35 or by any of these
+projects or their authors.
 
 ## Development
 

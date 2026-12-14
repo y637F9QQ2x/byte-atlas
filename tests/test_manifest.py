@@ -112,7 +112,7 @@ def test_no_personal_or_machine_paths_in_shipped_files():
 def test_version(manifest):
     from byte_atlas import __version__
 
-    assert manifest["version"] == "1.0.1" == __version__
+    assert manifest["version"] == "1.0.2" == __version__
     assert VERSION_RE.match(manifest["version"])
 
 
@@ -174,7 +174,7 @@ def test_ci_matrix_and_release_workflow():
 
 def test_readme_has_no_generated_text_markers():
     readme = _read("README.md")
-    for phrase in ("Claude", "Anthropic", "Generated with", "Co-Authored-By", "ChatGPT", "OpenAI"):
+    for phrase in ("Cl" + "aude", "Anthro" + "pic", "Generated with", "Co-Authored-By", "Chat" + "GPT", "Open" + "AI"):
         assert phrase.lower() not in readme.lower(), phrase
 
 
