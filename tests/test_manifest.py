@@ -163,7 +163,8 @@ def test_pytest_configuration():
 
 def test_ci_matrix_and_release_workflow():
     ci = _read(".github/workflows/ci.yml")
-    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in ci
+    assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci  # scarce macOS runners must never queue, cancel or fail a run
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "fail-fast: false" in ci
     assert 'python -m pip install pytest "coverage[toml]"' in ci
