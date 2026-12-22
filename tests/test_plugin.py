@@ -663,6 +663,25 @@ def test_region_limit_truncation_is_logged_and_counted_as_a_lower_bound(plugin, 
     assert not any(level == "warn" and "qualify" in message for level, message, _ in bn.LOG)
 
 
+def test_rows_past_the_report_cap_are_warned_about_and_logged(plugin, bn, monkeypatch):
+    monkeypatch.setattr(plugin.report, "MAX_REGION_ROWS", 1)
+    rng = seeded(4)
+    data = b"".join(random_bytes(rng, 1024) + bytes(1024) for _ in range(3))
+    bv = bn.BinaryView(data, 0x1000, raw=data)
+    plugin.show_high_entropy_regions(bv)
+    warnings = [message for level, message, _ in bn.LOG if level == "warn"]
+    assert any("lists only the first 1 of 3 high-entropy regions; the other 2 follow in the log" in message
+               for message in warnings)
+    infos = [message for level, message, _ in bn.LOG if level == "info" and "not listed in the report" in message]
+    assert len(infos) == 1 and "Serial correlation" in infos[0]
+    assert "0x1800" in infos[0] and "0x2000" in infos[0]
+    monkeypatch.setattr(plugin.report, "MAX_REGION_ROWS", 2000)
+    bn.LOG.clear()
+    plugin.show_high_entropy_regions(bv)
+    assert not any("not listed in the report" in message or "lists only the first" in message
+                   for _, message, _ in bn.LOG)
+
+
 def test_annotate_mentions_tag_errors(plugin, bn, monkeypatch):
     bv = _packed_view(bn)
     monkeypatch.setattr(bv, "create_tag_type", lambda name, icon: (_ for _ in ()).throw(RuntimeError("no")))

@@ -287,6 +287,15 @@ def test_readme_documents_every_command_and_setting():
     assert "python -m coverage report" in development
 
 
+def test_readme_settings_table_gives_every_key_with_its_title():
+    from byte_atlas import plugin
+
+    settings = _section(_readme(), "## Settings")
+    assert "| Setting | Title | Default | Meaning |" in settings
+    for key, properties in plugin.SETTINGS:
+        assert f"| `{key}` | {properties['title']} | " in settings, key
+
+
 def test_readme_credits_prior_art():
     prior_art = _section(_readme(), "## Prior art")
     for name in ("binvis", "scurve", "Aldo Cortesi", "Cantor Dust", "Battelle", "Chris Domas", "Veles", "CodiLime",

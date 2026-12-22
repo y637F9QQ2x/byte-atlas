@@ -768,9 +768,21 @@ def show_high_entropy_regions(bv: Any) -> _Job:
             rows=rows, relative=True, merge_gap=config.region_merge_gap, profile_png=profile_png, ticks=ticks,
         )
         adapter.show_markdown(bv, title, markdown, text)
+        _log_unlisted_regions(source.label, rows)
         return "done"
 
     return _start("high-entropy regions", work)
+
+
+def _log_unlisted_regions(label: str, rows: List[report.RegionRow]) -> None:
+    """Warn when the report table drops rows, and write the dropped rows to the log so none is lost."""
+    lines = report.unlisted_region_lines(rows)
+    if not lines:
+        return
+    unlisted = len(rows) - report.MAX_REGION_ROWS
+    adapter.log_warn(f"{label}: the region report lists only the first {report.MAX_REGION_ROWS:,} of {len(rows):,} "
+                     f"high-entropy regions; the other {unlisted:,} follow in the log")
+    adapter.log_info("\n".join([f"{label}: high-entropy regions not listed in the report:"] + lines))
 
 
 def annotate_high_entropy_regions(bv: Any) -> _Job:

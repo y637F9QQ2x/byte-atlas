@@ -57,7 +57,7 @@ from __future__ import annotations
 import math
 from array import array
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .colormap import (
     UNBACKED_COLOR,
@@ -364,8 +364,12 @@ def _group_ranges(layout: Layout, boundaries: Sequence[int]) -> List[Tuple[int, 
     return [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1)]
 
 
-def _draw_outlines(canvas: bytearray, layout: Layout, raster: Any, groups: List[Tuple[int, int]]) -> None:
-    """Recolour every pixel whose right or lower neighbour belongs to another group."""
+def _draw_outlines(canvas: bytearray, layout: Layout, raster: Any, groups: List[Tuple[int, int]]) -> Set[bytes]:
+    """Recolour every pixel whose right or lower neighbour belongs to another group.
+
+    Returns the set of outline colours written, so the caller can keep the
+    transparent background key from matching an outline pixel.
+    """
     side = layout.side
     capacity = layout.capacity
     grid = array("i", [-1]) * capacity
@@ -395,6 +399,7 @@ def _draw_outlines(canvas: bytearray, layout: Layout, raster: Any, groups: List[
             new = bytes(outline_rgb((old[0], old[1], old[2])))
             cache[old] = new
         canvas[offset:offset + 3] = new
+    return set(cache.values())
 
 
 def _draw_marker(canvas: bytearray, side: int, x: int, y: int) -> None:
@@ -490,7 +495,7 @@ def hilbert_map_source(
         colours.add(hole_colour)
     groups = _group_ranges(layout, cuts) if cuts and layout.pixels_used else []
     if len(groups) > 1:
-        _draw_outlines(canvas, layout, raster, groups)
+        colours.update(_draw_outlines(canvas, layout, raster, groups))
     marked = None
     if target is not None and layout.pixels_used:
         xs, ys = curve(layout.order)

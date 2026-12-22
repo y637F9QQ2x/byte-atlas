@@ -377,6 +377,32 @@ def test_boundaries_are_outlined():
     assert renderer.hilbert_map(b"", 2, "class", boundaries=[1]).boundaries == 0
 
 
+def test_outline_colour_is_never_the_transparent_key():
+    data = bytes(64) + b"A" * 64  # 128 of 256 pixels used: background pixels exist
+    plain = _decode(renderer.hilbert_map(data, 4, "class").png)
+    swatches = {_pixel_at(plain, 4, i) for i in range(128)}
+    outlines = {colormap.outline_rgb(colour) for colour in swatches} - swatches
+    assert outlines
+    clashes = 0
+    for key in sorted(outlines):
+        result = renderer.hilbert_map(data, 4, "class", boundaries=[64], background=key,
+                                      transparent_background=True)
+        image = _decode(result.png)
+        drawn = {image.pixel(x, y) for y in range(16) for x in range(16)
+                 if hilbert.xy2d(16, x, y) < 128}
+        if key in drawn:
+            clashes += 1
+            assert not result.transparent and image.transparent is None
+    assert clashes  # at least one outline pixel carried a candidate key
+    # without outlines the same background still becomes the transparent key
+    key = sorted(outlines)[0]
+    free = renderer.hilbert_map(data, 4, "class", background=key, transparent_background=True)
+    assert free.transparent and _decode(free.png).transparent == key
+    # the default magenta key is unaffected by outlines
+    default = renderer.hilbert_map(data, 4, "class", boundaries=[64], transparent_background=True)
+    assert default.transparent and _decode(default.png).transparent == MAGENTA
+
+
 def test_unbacked_ranges_get_their_own_colour():
     data = b"A" * 32 + bytes(32)
     result = renderer.hilbert_map(data, 3, "class", unbacked=[(32, 32), (0, 0)], transparent_background=True)

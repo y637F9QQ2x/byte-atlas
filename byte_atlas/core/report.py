@@ -48,6 +48,7 @@ __all__ = [
     "hilbert_report",
     "digraph_report",
     "regions_report",
+    "unlisted_region_lines",
     "profile_ticks",
     "image_file_name",
 ]
@@ -62,6 +63,9 @@ MIN_DISPLAY = 256
 MAX_SPAN_ROWS = 64
 #: Most rows of the high-entropy region table (a larger table is too slow to lay out in the report view).
 MAX_REGION_ROWS = 2000
+#: Columns of the high-entropy region table.
+_REGION_HEADER = ("Start", "End (exclusive)", "Length", "Section", "Perms", "Code", "Mean (bits/byte)", "Peak",
+                  "Chi-square p", "Serial correlation", "Likely")
 #: Links in reports navigate the view that shows the report.
 LINK_PREFIX = "binaryninja://?expr="
 
@@ -665,8 +669,7 @@ def regions_report(
     md = [f"# {_escape_markdown(title)}", "", "| Property | Value |", "|---|---|"]
     md.extend(f"| {_escape_markdown(key)} | {_escape_markdown(value)} |" for key, value in facts)
     md.append("")
-    header = ["Start", "End (exclusive)", "Length", "Section", "Perms", "Code", "Mean (bits/byte)", "Peak",
-              "Chi-square p", "Serial correlation", "Likely"]
+    header = list(_REGION_HEADER)
     text_rows: List[List[str]] = []
     if entries:
         md.append("| " + " | ".join(header) + " |")
@@ -704,6 +707,26 @@ def regions_report(
     else:
         text += "\nNo block reached the threshold.\n"
     return "\n".join(md) + "\n", text
+
+
+def unlisted_region_lines(rows: Sequence[RegionRow]) -> List[str]:
+    """Plain-text table of the rows :func:`regions_report` leaves out (past :data:`MAX_REGION_ROWS`).
+
+    Returns an empty list when every row fits in the report.  The table has
+    the report's columns, so the regions it drops can still be found (for
+    example in the log).
+    """
+    entries = list(rows)
+    if not all(isinstance(entry, RegionRow) for entry in entries):
+        raise InputError("rows must be RegionRow objects")
+    if len(entries) <= MAX_REGION_ROWS:
+        return []
+    header = list(_REGION_HEADER)
+    table: List[List[str]] = []
+    for entry in entries[MAX_REGION_ROWS:]:
+        start, end, cells = _region_cells(entry)
+        table.append([start, end] + cells)
+    return _text_table(header, table)
 
 
 def profile_ticks(source_map: SourceMap, ticks: int = 8) -> List[Tuple[str, str, str]]:

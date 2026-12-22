@@ -455,3 +455,21 @@ def test_regions_report_lists_a_bounded_number_of_rows():
     assert last_listed in markdown and first_hidden not in markdown and first_hidden not in text
     small, _ = report.regions_report("t", "src", 0x2000, RegionScan(found[:3], 3, False), 1024, 7.2)
     assert "are listed" not in small
+
+
+def test_unlisted_region_lines_cover_exactly_the_rows_the_report_drops():
+    count = report.MAX_REGION_ROWS + 3
+    found = tuple(Region(0x1000 + 0x100 * index, 0x80, 7.9, 7.95) for index in range(count))
+    rows = [report.RegionRow(region, region.start, region.start) for region in found]
+    rows[-1] = report.RegionRow(found[-1], None, 0x9000)  # an unmapped region is listed by file offset
+    lines = report.unlisted_region_lines(rows)
+    assert lines[0].split()[0] == "Start" and "Serial correlation" in lines[0]
+    body = "\n".join(lines[1:])
+    for index in range(report.MAX_REGION_ROWS, count - 1):
+        assert f"{0x1000 + 0x100 * index:#x}" in body
+    assert "file 0x9000" in body and "not mapped" in body
+    assert f"{0x1000 + 0x100 * (report.MAX_REGION_ROWS - 1):#x}" not in body
+    assert report.unlisted_region_lines(rows[:report.MAX_REGION_ROWS]) == []
+    assert report.unlisted_region_lines([]) == []
+    with pytest.raises(InputError):
+        report.unlisted_region_lines([object()])

@@ -127,21 +127,21 @@ Byte Atlas 1.0.0 named them `byteatlas.<name>`; each setting lists its old
 name in Binary Ninja's `aliases` property (the schema field for the old keys
 of a renamed setting), so values saved under the old names carry over.
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `byte_atlas.hilbertOrder` | 9 | The image is 2^order pixels wide and high (1 to 10; 9 gives 512 x 512). |
-| `byte_atlas.entropyWindow` | 256 | Bytes around each pixel used for its entropy (16 to 65536). |
-| `byte_atlas.source` | `file` | `file`: the raw file contents, including headers and overlays. `view`: the mapped segments, joined in address order. Used by the whole-view maps and the region commands. |
-| `byte_atlas.maxBytes` | 67108864 (64 MiB) | Maps of larger sources are computed from evenly spaced samples covering the whole source, reading about this many bytes (4096 to 4294967296). Entropy samples are never shorter than 256 bytes (or the entropy window, if shorter), so entropy maps may read more (see below). Region scans always read every byte. |
-| `byte_atlas.includeUnbacked` | off | Also draw zero-fill memory (such as `.bss`) of the mapped segments and selections, in its own colour. |
-| `byte_atlas.drawBoundaries` | on | Outline sections, segments and unmapped parts in Hilbert maps. |
-| `byte_atlas.classBlend` | off | In byte-class maps with several bytes per pixel, mix the class colours by their share instead of showing the most common class. |
-| `byte_atlas.saveImages` | off | Ask for a file name and also save every image as a PNG file. |
-| `byte_atlas.regionBlockSize` | 1024 | Block length, in bytes, used by the region commands (64 to 1048576). |
-| `byte_atlas.regionThreshold` | 7.2 | Blocks scoring at least this much (0 to 8) form high-entropy regions; random data scores 8.0 at any block size (see below). |
-| `byte_atlas.regionMergeGap` | 0 | Join runs separated by at most this many low-entropy blocks into one region (0 to 64). |
-| `byte_atlas.regionLimit` | 1000 | The region commands list or annotate at most this many regions (1 to 100000). |
-| `byte_atlas.annotateTags` | on | Annotate also adds a "High Entropy" data tag at every region start, so the regions are listed in the Tags sidebar. |
+| Setting | Title | Default | Meaning |
+|---|---|---|---|
+| `byte_atlas.hilbertOrder` | Hilbert map order | 9 | The image is 2^order pixels wide and high (1 to 10; 9 gives 512 x 512). |
+| `byte_atlas.entropyWindow` | Entropy window | 256 | Bytes around each pixel used for its entropy (16 to 65536). |
+| `byte_atlas.source` | Data source | `file` | `file`: the raw file contents, including headers and overlays. `view`: the mapped segments, joined in address order. Used by the whole-view maps and the region commands. |
+| `byte_atlas.maxBytes` | Maximum bytes read per map | 67108864 (64 MiB) | Maps of larger sources are computed from evenly spaced samples covering the whole source, reading about this many bytes (4096 to 4294967296). Entropy samples are never shorter than 256 bytes (or the entropy window, if shorter), so entropy maps may read more (see below). Region scans always read every byte. |
+| `byte_atlas.includeUnbacked` | Include zero-fill memory | off | Also draw zero-fill memory (such as `.bss`) of the mapped segments and selections, in its own colour. |
+| `byte_atlas.drawBoundaries` | Outline sections and segments | on | Outline sections, segments and unmapped parts in Hilbert maps. |
+| `byte_atlas.classBlend` | Blend byte-class colours | off | In byte-class maps with several bytes per pixel, mix the class colours by their share instead of showing the most common class. |
+| `byte_atlas.saveImages` | Save images as PNG files | off | Ask for a file name and also save every image as a PNG file. |
+| `byte_atlas.regionBlockSize` | Region block size | 1024 | Block length, in bytes, used by the region commands (64 to 1048576). |
+| `byte_atlas.regionThreshold` | Region entropy threshold | 7.2 | Blocks scoring at least this much (0 to 8) form high-entropy regions; random data scores 8.0 at any block size (see below). |
+| `byte_atlas.regionMergeGap` | Region merge gap | 0 | Join runs separated by at most this many low-entropy blocks into one region (0 to 64). |
+| `byte_atlas.regionLimit` | Maximum regions | 1000 | The region commands list or annotate at most this many regions (1 to 100000). |
+| `byte_atlas.annotateTags` | Tag annotated regions | on | Annotate also adds a "High Entropy" data tag at every region start, so the regions are listed in the Tags sidebar. |
 
 Out-of-range values are clamped to these limits.
 
@@ -209,7 +209,9 @@ half-open ranges (the end is the first byte after the region), its length,
 section or segment, permissions, whether a function overlaps it, its mean and
 peak entropy in bits per byte, and the chi-square test of its byte frequencies
 against a uniform distribution (as in `ent`; regions over 4 MiB are tested on
-evenly spaced samples). A p-value between 0.01 and 0.99 is what encrypted or
+evenly spaced samples), and its serial correlation (the lag-1 correlation of
+each byte with the next, as in `ent`: about 0 for random data, `n/a` for
+constant data). A p-value between 0.01 and 0.99 is what encrypted or
 random data gives, and also LZMA-style compressed data (xz, 7z, UPX --lzma),
 whose byte frequencies are just as uniform; other compressed data (zlib,
 bzip2) has slightly uneven byte frequencies and gives a p-value below 0.01
