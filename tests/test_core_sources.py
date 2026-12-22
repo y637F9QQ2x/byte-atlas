@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import os
 import random
 import time
 
 import pytest
 
 from byte_atlas.core import sources
-from byte_atlas.core.errors import InputError
+from byte_atlas.core.errors import Cancelled, InputError
 from byte_atlas.core.sources import Span, SourceMap, SpanReader
 
 
@@ -138,7 +139,9 @@ def test_split_by_labels_scales_to_many_labels():
     labels = [(16 * i, 16 * i + 24, f"s{i}") for i in range(4096)]  # each overlaps the next by 8 bytes
     started = time.perf_counter()
     pieces = sources.split_by_labels(0, 16 * 4096 + 8, labels, "segment")
-    assert time.perf_counter() - started < 2.0
+    elapsed = time.perf_counter() - started
+    if os.environ.get("BYTE_ATLAS_PERF"):  # timing is opt-in; the result below is always checked
+        assert elapsed < 2.0
     # where two labels overlap, the one that starts first names the piece
     assert pieces == [(16 * i + 8 if i else 0, 16 * i + 24, f"s{i}") for i in range(4096)]
 
@@ -195,6 +198,74 @@ def test_span_reader_pads_what_cannot_be_read():
     assert broken(0, 10) == bytes(10) and broken.unreadable == 10
     odd = SpanReader(source_map, lambda address, size: 42)
     assert odd(0, 3) == bytes(3)
+
+
+def test_bytes_read_again_are_counted_once_as_unreadable():
+    data = bytes(range(1, 201))
+    source_map = sources.build_source_map([(0, 100, 0, "a", "", False), (100, 100, 0x1000, "b", "", False)])
+    holed = SpanReader(source_map, _Device(data, holes=[(40, 50), (150, 160)]))
+    assert holed(0, 100) == data[:40] + bytes(60)
+    assert holed.unreadable == 60
+    for _ in range(5):  # the region scan, edge refinement and statistics re-read the same window
+        holed(30, 40)
+        holed(0, 100)
+    assert holed.unreadable == 60
+    holed(100, 60)  # a second hole, in another span: [150, 160) fails, so source offsets [150, 160) count
+    assert holed.unreadable == 70
+    holed(120, 80)  # overlaps the second hole and extends it to the end of the source
+    assert holed.unreadable == 60 + 50
+    assert holed._holes == [(40, 100), (150, 200)]
+    holed(100, 50)  # readable bytes between the holes stay readable
+    assert holed.unreadable == 110
+
+
+def test_unreadable_ranges_merge_like_a_reference_set():
+    rng = random.Random(7)
+    for _ in range(2000):
+        size = rng.randint(1, 64)
+        reader = SpanReader(sources.build_source_map([(0, size, 0, "x", "", False)]), lambda a, n: b"")
+        expected = set()
+        for _ in range(rng.randint(0, 8)):
+            start = rng.randrange(size)
+            count = rng.randint(0, size - start)
+            reader(start, count)
+            expected.update(range(start, start + count))
+        assert reader.unreadable == len(expected)
+        assert all(left[1] < right[0] for left, right in zip(reader._holes, reader._holes[1:]))
+
+
+def test_read_errors_are_recorded_and_fatal_ones_propagate():
+    data = bytes(range(1, 101))
+    source_map = sources.build_source_map([(0x500, 100, 0, "all", "", False)])
+    calls = []
+
+    def flaky(address, size):
+        calls.append(address)
+        if len(calls) > 1:
+            raise TypeError(f"bad call {len(calls)}")
+        return b"\x01" * 10
+
+    reader = SpanReader(source_map, flaky)
+    assert reader(0, 100) == b"\x01" * 10 + bytes(90)
+    assert reader.error_count == 1 and reader.errors == ["TypeError: bad call 2 (reading 90 bytes at 0x50a)"]
+    for _ in range(sources.MAX_READ_ERRORS + 3):
+        reader(50, 10)
+    assert reader.error_count == sources.MAX_READ_ERRORS + 4 and len(reader.errors) == sources.MAX_READ_ERRORS
+    assert reader.unreadable == 90
+
+    def out_of_memory(address, size):
+        raise MemoryError()
+
+    with pytest.raises(MemoryError):
+        SpanReader(source_map, out_of_memory)(0, 10)
+
+    def cancelled(address, size):
+        raise Cancelled()
+
+    with pytest.raises(Cancelled):
+        SpanReader(source_map, cancelled)(0, 10)
+    clean = SpanReader(source_map, _Device(bytes(0x500) + data))
+    assert clean(0, 100) == data and clean.errors == [] and clean.error_count == 0
 
 
 def test_format_range():

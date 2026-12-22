@@ -354,8 +354,8 @@ projects or their authors.
 
 ## Development
 
-The tests need Python 3.10 or newer and pytest. CI runs them on Linux, Windows
-and macOS with Python 3.10 to 3.13; to run exactly what CI runs, from the
+The tests need Python 3.10 or newer and pytest. CI runs them on Linux and
+Windows with Python 3.10 to 3.13; to run exactly what CI runs, from the
 repository root:
 
 ```

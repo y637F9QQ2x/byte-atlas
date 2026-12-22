@@ -199,6 +199,28 @@ def test_short_reads_keep_later_offsets_aligned(bn, monkeypatch):
     assert len(data) == 200
     assert data[:80] == b"A" * 80 and data[80:] == bytes(120)
     assert source.unreadable_note() == "120 bytes could not be read and were treated as zero bytes."
+    assert any(level == "warn" and "120 bytes could not be read" in text for level, text, _ in bn.LOG)
+
+
+def test_unreadable_bytes_read_twice_are_noted_once_with_the_error(bn, monkeypatch):
+    bv = bn.BinaryView(segments=[(0x1000, b"A" * 100)])
+    real = bv.read
+
+    def failing(addr, length):
+        if addr >= 0x1040:
+            raise OSError("page not present")
+        return real(addr, min(length, 0x1040 - addr))
+
+    monkeypatch.setattr(bv, "read", failing)
+    source = adapter.view_source(bv)
+    for _ in range(4):  # scanning, edge refinement and statistics read the same bytes again
+        assert source.reader(0, 100) == b"A" * 64 + bytes(36)
+    note = source.unreadable_note()
+    assert note.startswith("36 bytes could not be read and were treated as zero bytes. 4 reads failed; the first "
+                           "error was OSError: page not present (reading 36 bytes at 0x1040).")
+    warnings = [text for level, text, _ in bn.LOG if level == "warn"]
+    assert any("36 bytes could not be read" in text for text in warnings)
+    assert sum("read error: OSError: page not present" in text for text in warnings) == 4
 
 
 def test_selection_source_walks_segments_and_skips_gaps(bn):
@@ -875,3 +897,61 @@ def test_has_annotations_reads_the_legacy_list_once(bn):
     assert len(adapter._LEGACY) == adapter._MAX_LEGACY_CACHED
     unnamed = _Broken()
     assert adapter._cache_key(unnamed) is None and adapter.has_annotations(unnamed) is False
+
+
+def test_has_annotations_stops_early_and_remembers_a_view_with_annotations(bn):
+    state_reads, data_reads = [], []
+
+    class CountingTag:
+        def __init__(self, tag):
+            self._tag = tag
+
+        @property
+        def data(self):
+            data_reads.append(1)
+            return self._tag.data
+
+    class Counting(bn.BinaryView):
+        def query_metadata(self, key):
+            state_reads.append(key)
+            return super().query_metadata(key)
+
+        def tags_for_data_by_type(self, tag_type):
+            return [(address, CountingTag(tag)) for address, tag in super().tags_for_data_by_type(tag_type)]
+
+    bv = Counting(bytes(0x10000))
+    adapter.annotate_regions(bv, _entries(*(Region(0x100 * index, 0x40, 7.9, 8.0) for index in range(1, 200))))
+    state_reads.clear()
+    for _ in range(5):  # every menu the UI builds asks again
+        assert adapter.has_annotations(bv) is True
+    assert state_reads.count(adapter.STATE_KEY) == 1
+    # undo of Clear Annotations: the tags are back, the state is not
+    saved = _save(bv)
+    assert adapter.clear_annotations(bv) == 199 and adapter.has_annotations(bv) is False
+    _undo(bv, saved)
+    state_reads.clear()
+    data_reads.clear()
+    for _ in range(5):
+        assert adapter.has_annotations(bv) is True
+    assert len(data_reads) == 1  # the first Byte Atlas tag answers; the other 198 are never read
+    assert state_reads.count(adapter.STATE_KEY) == 1
+    # Annotate and Clear Annotations forget the answer; an absent answer is not remembered
+    assert adapter.clear_annotations(bv) == 199 and adapter.has_annotations(bv) is False
+    data_reads.clear()
+    assert adapter.has_annotations(bv) is False and data_reads == []
+    for index in range(adapter._MAX_LEGACY_CACHED + 5):
+        view = bn.BinaryView(b"x")
+        view.metadata[adapter.STATE_KEY] = "x"
+        assert adapter.has_annotations(view) is True
+    assert len(adapter._PRESENT) == adapter._MAX_LEGACY_CACHED
+    foreign = bn.BinaryView(bytes(0x100))
+    foreign.create_tag_type(adapter.TAG_TYPE, adapter.TAG_ICON)
+    foreign.add_tag(0x10, adapter.TAG_TYPE, "a note of the user's own")
+    assert adapter._any_tagged(foreign, foreign.get_tag_type(adapter.TAG_TYPE)) is False
+
+    class Odd(bn.BinaryView):
+        def tags_for_data_by_type(self, tag_type):
+            return [(0x10,), (0x20, object())]
+
+    assert adapter._any_tagged(Odd(b"x"), None) is False
+    assert adapter._any_tagged(_Broken(), None) is False

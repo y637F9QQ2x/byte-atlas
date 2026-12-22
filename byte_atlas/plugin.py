@@ -709,6 +709,10 @@ def _scan(
         profile=chart,
         progress=subrange(progress, 0, 800, 1000),
     )
+    if scan.truncated:
+        adapter.log_warn(f"{source.label}: at least {len(rows) + max(scan.dropped, 1):,} high-entropy regions "
+                         f"qualify; only the first {len(rows):,} are kept (byte_atlas.regionLimit is "
+                         f"{config.region_limit:,})")
     tested = subrange(progress, 800, 1000, 1000)
     total = max(sum(row.region.length for row in rows), 1)
     done = 0
@@ -793,7 +797,8 @@ def annotate_high_entropy_regions(bv: Any) -> _Job:
             parts.append(f"{skipped:,} region{'s are' if skipped != 1 else ' is'} in file bytes no segment maps and "
                          "could not be annotated (see Show Report).")
         if scan.truncated:
-            parts.append(f"More regions exist than byte_atlas.regionLimit ({config.region_limit:,}) allows.")
+            parts.append(f"More regions exist than byte_atlas.regionLimit ({config.region_limit:,}) allows. At least "
+                         f"{len(rows) + max(scan.dropped, 1):,} qualify.")
         if result.tag_errors:
             parts.append("Some tags could not be added (details in the log).")
         if source.kind == adapter.SOURCE_VIEW:

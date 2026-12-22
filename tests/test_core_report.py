@@ -237,6 +237,19 @@ def test_regions_report_without_regions():
     assert "(list truncated" not in markdown
 
 
+def test_truncated_region_counts_are_lower_bounds():
+    found = (Region(0x1000, 1024, 7.9, 8.0), Region(0x3000, 1024, 7.9, 8.0))
+    markdown, text = report.regions_report("t", "src", 0x10000, RegionScan(found, 40, True, 7), 1024, 7.5)
+    summary = "at least 9 (2 listed; list truncated by the region limit, byte_atlas.regionLimit)"
+    assert summary in text and r"| Regions | at least 9 \(2 listed; list truncated" in markdown
+    assert "| Regions | 2 |" not in markdown
+    # a truncated scan that did not count what it left out still left out at least one region
+    uncounted, _ = report.regions_report("t", "src", 0x10000, RegionScan(found, 40, True), 1024, 7.5)
+    assert r"at least 3 \(2 listed;" in uncounted
+    exact, _ = report.regions_report("t", "src", 0x10000, RegionScan(found, 40, False), 1024, 7.5)
+    assert "| Regions | 2 |" in exact and "listed; list truncated" not in exact
+
+
 def test_legends():
     entropy_legend = report.hilbert_legend("entropy", 256)
     top = entropy.expected_random_entropy(256)

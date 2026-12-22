@@ -16,7 +16,7 @@ import heapq
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple
 
-from .errors import InputError
+from .errors import Cancelled, InputError
 from .validation import as_int
 
 __all__ = [
@@ -27,6 +27,7 @@ __all__ = [
     "build_source_map",
     "split_by_labels",
     "SpanReader",
+    "MAX_READ_ERRORS",
     "format_range",
 ]
 
@@ -222,13 +223,19 @@ def split_by_labels(
     return pieces
 
 
+#: Most read errors a :class:`SpanReader` keeps the description of (all of them are counted).
+MAX_READ_ERRORS = 8
+
+
 class SpanReader:
     """Reader over a :class:`SourceMap`: always returns exactly the bytes asked for.
 
     ``read(read_at, size)`` fetches raw bytes and may return fewer (or raise);
     bytes that cannot be read are replaced by zeros so that every later offset
-    keeps its place, and are counted in :attr:`unreadable`.  Zero-fill spans
-    are returned as zeros without reading.
+    keeps its place, and their source offsets are recorded (see
+    :attr:`unreadable`).  An exception raised by ``read`` is recorded in
+    :attr:`errors` (``MemoryError`` and :class:`.errors.Cancelled` are not
+    caught).  Zero-fill spans are returned as zeros without reading.
     """
 
     def __init__(self, source_map: SourceMap, read: Callable[[int, int], Any]) -> None:
@@ -238,16 +245,48 @@ class SpanReader:
             raise InputError("read must be callable")
         self.source_map = source_map
         self._read = read
-        #: Number of bytes that could not be read and were replaced by zeros.
-        self.unreadable = 0
+        # sorted, disjoint, non-adjacent ``[start, end)`` source-offset ranges that could not be read
+        self._holes: List[Tuple[int, int]] = []
+        #: ``"<type>: <message> (reading <n> bytes at <address>)"`` of the first :data:`MAX_READ_ERRORS`
+        #: exceptions raised by ``read``.
+        self.errors: List[str] = []
+        #: Number of exceptions raised by ``read`` (at least ``len(errors)``).
+        self.error_count = 0
 
-    def _fetch(self, address: int, size: int) -> bytes:
+    @property
+    def unreadable(self) -> int:
+        """Number of distinct source bytes that could not be read and were replaced by zeros.
+
+        A byte read again (and failing again) is counted once.
+        """
+        return sum(end - start for start, end in self._holes)
+
+    def _mark(self, start: int, end: int) -> None:
+        """Add source offsets ``[start, end)`` to the unreadable ranges, merging overlaps."""
+        holes = self._holes
+        low = bisect.bisect_left(holes, (start, start))
+        if low and holes[low - 1][1] >= start:
+            low -= 1
+        high = low
+        while high < len(holes) and holes[high][0] <= end:
+            start = min(start, holes[high][0])
+            end = max(end, holes[high][1])
+            high += 1
+        holes[low:high] = [(start, end)]
+
+    def _fetch(self, address: int, size: int, offset: int) -> bytes:
         parts: List[bytes] = []
         done = 0
         while done < size:
             try:
                 piece = self._read(address + done, size - done)
-            except Exception:
+            except (MemoryError, Cancelled):
+                raise
+            except Exception as exc:
+                self.error_count += 1
+                if len(self.errors) < MAX_READ_ERRORS:
+                    self.errors.append(f"{type(exc).__name__}: {exc} (reading {size - done:,} bytes at "
+                                       f"{address + done:#x})")
                 piece = b""
             if not isinstance(piece, (bytes, bytearray, memoryview)):
                 piece = b""
@@ -257,7 +296,7 @@ class SpanReader:
             parts.append(piece)
             done += len(piece)
         if done < size:
-            self.unreadable += size - done
+            self._mark(offset + done, offset + size)
             parts.append(bytes(size - done))
         return b"".join(parts)
 
@@ -277,7 +316,7 @@ class SpanReader:
             if span.unbacked:
                 parts.append(bytes(count))
             else:
-                parts.append(self._fetch(span.read_at + (position - span.offset), count))
+                parts.append(self._fetch(span.read_at + (position - span.offset), count, position))
             position += count
             index += 1
         return b"".join(parts)

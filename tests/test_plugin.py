@@ -313,6 +313,7 @@ def test_unreadable_bytes_are_noted(plugin, bn, monkeypatch):
     plugin.show_high_entropy_regions(bv)
     for report in bv.reports:
         assert "40 bytes could not be read and were treated as zero bytes." in report[3]
+    assert any(level == "warn" and "40 bytes could not be read" in message for level, message, _ in bn.LOG)
 
 
 def test_images_can_be_saved(plugin, bn, tmp_path):
@@ -637,6 +638,29 @@ def test_annotate_reports_limits_unmapped_regions_and_unscanned_bytes(plugin, bn
     _set(bn, "byte_atlas.source", "view")
     plugin.annotate_high_entropy_regions(bv)
     assert "2,048 file bytes outside every segment were not scanned." in _messages(bn)[-1]
+
+
+def test_region_limit_truncation_is_logged_and_counted_as_a_lower_bound(plugin, bn):
+    _set(bn, "byte_atlas.regionLimit", 1)
+    rng = seeded(4)
+    data = b"".join(random_bytes(rng, 1024) + bytes(1024) for _ in range(3))
+    bv = bn.BinaryView(data, 0x1000, raw=data)
+    plugin.show_high_entropy_regions(bv)
+    markdown, text = bv.reports[-1][2:]
+    assert "at least 3 (1 listed; list truncated by the region limit, byte_atlas.regionLimit)" in text
+    assert r"| Regions | at least 3 \(1 listed;" in markdown
+    warnings = [message for level, message, _ in bn.LOG if level == "warn"]
+    assert any("at least 3 high-entropy regions qualify; only the first 1 are kept (byte_atlas.regionLimit is 1)"
+               in message for message in warnings)
+    bn.LOG.clear()
+    plugin.annotate_high_entropy_regions(bv)
+    assert "More regions exist than byte_atlas.regionLimit (1) allows. At least 3 qualify." in _messages(bn)[-1]
+    assert any(level == "warn" and "at least 3 high-entropy regions qualify" in message
+               for level, message, _ in bn.LOG)
+    _set(bn, "byte_atlas.regionLimit", 3)
+    bn.LOG.clear()
+    plugin.show_high_entropy_regions(bv)
+    assert not any(level == "warn" and "qualify" in message for level, message, _ in bn.LOG)
 
 
 def test_annotate_mentions_tag_errors(plugin, bn, monkeypatch):

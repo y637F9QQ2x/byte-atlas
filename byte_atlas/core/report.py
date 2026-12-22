@@ -640,7 +640,12 @@ def regions_report(
     if not all(isinstance(entry, RegionRow) for entry in entries):
         raise InputError("rows must be RegionRow objects")
     count = len(entries)
-    summary = f"{count:,}" + (" (list truncated by the region limit)" if scan.truncated else "")
+    if scan.truncated:
+        # a truncated scan left out at least one qualifying region, even when it did not count them
+        summary = (f"at least {count + max(scan.dropped, 1):,} ({count:,} listed; list truncated by the region "
+                   "limit, byte_atlas.regionLimit)")
+    else:
+        summary = f"{count:,}"
     if relative:
         raw = level * expected_random_entropy(width) / 8.0
         threshold_text = (f"{level:.2f} on a scale where random data scores 8.0 at any block size "

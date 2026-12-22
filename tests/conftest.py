@@ -40,9 +40,11 @@ def _fresh_fake_binaryninja():
 
     binaryninja._reset()
     bn_adapter._LEGACY.clear()
+    bn_adapter._PRESENT.clear()
     yield
     binaryninja._reset()
     bn_adapter._LEGACY.clear()
+    bn_adapter._PRESENT.clear()
 
 
 @pytest.fixture

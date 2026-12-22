@@ -94,6 +94,20 @@ def test_limit_and_truncation():
     assert len(capped.regions) == 1 and capped.truncated
 
 
+def test_truncated_scans_count_the_regions_left_out():
+    rng = seeded(5)
+    data = b"".join(random_bytes(rng, 1024) + bytes(1024) for _ in range(6))
+    for limit in range(1, 8):
+        scan = regions.find_regions(data, block=1024, limit=limit)
+        assert len(scan.regions) + scan.dropped == 6  # every qualifying region is either listed or counted
+        assert scan.truncated == (scan.dropped > 0)
+    a = RegionScan((Region(0x1000, 10, 8.0, 8.0),), 4, True, 5)
+    b = RegionScan((Region(0x2000, 10, 8.0, 8.0), Region(0x3000, 10, 8.0, 8.0)), 3, False)
+    combined = regions.combine_scans([a, b], limit=2)
+    assert len(combined.regions) == 2 and combined.truncated and combined.dropped == 5 + 1
+    assert regions.combine_scans([a, b], limit=10).dropped == 5
+
+
 def test_empty_and_low_entropy_input():
     assert regions.find_regions(b"") == RegionScan((), 0, False)
     assert regions.find_regions(b"A" * 5000).regions == ()

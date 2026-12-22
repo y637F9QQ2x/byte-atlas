@@ -97,11 +97,23 @@ class Source:
         return self.source_map.length
 
     def unreadable_note(self) -> str:
-        """A note when some bytes could not be read (they were used as zeros)."""
+        """A note when some bytes could not be read (they were used as zeros), also logged at warn level.
+
+        The note names the first read error, when the reader raised one.
+        """
         missing = self.reader.unreadable
         if not missing:
             return ""
-        return f"{missing:,} byte{'s' if missing != 1 else ''} could not be read and were treated as zero bytes."
+        note = f"{missing:,} byte{'s' if missing != 1 else ''} could not be read and were treated as zero bytes."
+        errors = self.reader.errors
+        if errors:
+            count = self.reader.error_count
+            note += (f" {count:,} read{'s' if count != 1 else ''} failed; the first error was "
+                     f"{errors[0]}.")
+        log_warn(f"{self.label}: {note}")
+        for error in errors:
+            log_warn(f"{self.label}: read error: {error}")
+        return note
 
 
 @dataclass(frozen=True)
@@ -738,6 +750,22 @@ def _tagged_addresses(bv: Any, tag_type: Any) -> Set[int]:
     return found
 
 
+def _any_tagged(bv: Any, tag_type: Any) -> bool:
+    """Whether a data tag of ``tag_type`` carries a Byte Atlas line (stops at the first one found)."""
+    try:
+        pairs = bv.tags_for_data_by_type(tag_type)
+        for pair in pairs:
+            try:
+                _, tag = pair
+                if annotations.is_annotation(tag.data):
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        return False
+    return False
+
+
 def _addresses_in_view(bv: Any) -> Set[int]:
     """Addresses whose comment or data tags carry a Byte Atlas line, found in the view itself.
 
@@ -777,6 +805,8 @@ def _addresses_to_change(bv: Any) -> List[int]:
 #: Most views remembered by :func:`has_annotations` as holding the 1.0.0 address list.
 _MAX_LEGACY_CACHED = 64
 _LEGACY: "OrderedDict[Any, bool]" = OrderedDict()
+#: Views :func:`has_annotations` found holding annotations (state, 1.0.0 list or tags), same bound.
+_PRESENT: "OrderedDict[Any, bool]" = OrderedDict()
 _LEGACY_LOCK = threading.Lock()
 
 
@@ -792,6 +822,7 @@ def _forget_legacy(bv: Any) -> None:
     key = _cache_key(bv)
     with _LEGACY_LOCK:
         _LEGACY.pop(key, None)
+        _PRESENT.pop(key, None)
 
 
 def _has_metadata(bv: Any, key: str) -> bool:
@@ -833,11 +864,30 @@ def has_annotations(bv: Any) -> bool:
     True when annotation state is stored, or when data tags of
     :data:`TAG_TYPE` carrying a Byte Atlas line are in the view (an undo of
     Clear Annotations restores them but not the state).
+
+    Binary Ninja runs this on the UI thread for every menu it builds, while
+    the stored state can be megabytes of JSON and the view can hold many
+    tags, so a view found holding annotations is remembered (per
+    :func:`_cache_key`) until Annotate or Clear Annotations changes it, and
+    the tag check stops at the first Byte Atlas tag.  An absent answer is
+    not remembered (an undo can bring the tags back).
     """
-    if _has_metadata(bv, STATE_KEY) or _has_legacy_list(bv):
-        return True
-    tag_type = _our_tag_type(bv)
-    return tag_type is not None and bool(_tagged_addresses(bv, tag_type))
+    key = _cache_key(bv)
+    if key is not None:
+        with _LEGACY_LOCK:
+            if key in _PRESENT:
+                return True
+    present = _has_metadata(bv, STATE_KEY) or _has_legacy_list(bv)
+    if not present:
+        tag_type = _our_tag_type(bv)
+        present = tag_type is not None and _any_tagged(bv, tag_type)
+    if present and key is not None:
+        with _LEGACY_LOCK:
+            _PRESENT[key] = True
+            _PRESENT.move_to_end(key)
+            while len(_PRESENT) > _MAX_LEGACY_CACHED:
+                _PRESENT.popitem(last=False)
+    return present
 
 
 def _drop_metadata(bv: Any, key: str) -> None:

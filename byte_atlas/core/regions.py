@@ -99,6 +99,8 @@ class RegionScan:
     regions: Tuple[Region, ...]
     blocks: int
     truncated: bool
+    #: Qualifying regions left out because of ``limit`` (so at least ``len(regions) + dropped`` exist).
+    dropped: int = 0
 
 
 def block_score(value: float, length: int, relative: bool, *, expected: Optional[float] = None) -> float:
@@ -244,6 +246,7 @@ class _Runs:
         self.cap = cap
         self.found: List[Tuple[int, int, float, float]] = []  # local start, end, weighted, peak
         self.truncated = False
+        self.dropped = 0
         self.start = -1
         self.end = 0
         self.weighted = 0.0
@@ -255,6 +258,7 @@ class _Runs:
         if self.start >= 0 and self.end - self.start >= self.shortest:
             if len(self.found) >= self.cap:
                 self.truncated = True
+                self.dropped += 1
             else:
                 self.found.append((self.start, self.end, self.weighted, self.peak))
         self.start = -1
@@ -364,7 +368,7 @@ def scan_source(
                 low, high = new_low, new_high
         regions.append(Region(origin + low, high - low, mean, peak))
         previous_end = high
-    return RegionScan(tuple(regions), blocks, runs.truncated)
+    return RegionScan(tuple(regions), blocks, runs.truncated, runs.dropped)
 
 
 def find_regions(
@@ -407,4 +411,5 @@ def combine_scans(scans: Sequence[RegionScan], limit: int = DEFAULT_LIMIT) -> Re
     cap = as_int(limit, "limit", 1, MAX_LIMIT)
     regions = sorted((region for scan in scans for region in scan.regions), key=lambda region: region.start)
     truncated = any(scan.truncated for scan in scans) or len(regions) > cap
-    return RegionScan(tuple(regions[:cap]), sum(scan.blocks for scan in scans), truncated)
+    dropped = sum(scan.dropped for scan in scans) + max(len(regions) - cap, 0)
+    return RegionScan(tuple(regions[:cap]), sum(scan.blocks for scan in scans), truncated, dropped)
