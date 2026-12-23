@@ -696,8 +696,9 @@ def regions_report(
             md.extend(f"| {_escape_markdown(a)} | {_escape_markdown(b)} | {_escape_markdown(c)} |" for a, b, c in ticks)
     extra = list(notes)
     if count > MAX_REGION_ROWS:
-        extra.insert(0, f"Only the first {MAX_REGION_ROWS:,} of the {count:,} regions are listed; Annotate marks "
-                        "every region start with a comment (and a tag listed in the Tags sidebar).")
+        extra.insert(0, f"Only the first {MAX_REGION_ROWS:,} of the {count:,} regions are listed here; the other "
+                        f"{count - MAX_REGION_ROWS:,} are written to the log. Annotate marks every mapped region "
+                        "start with a comment (and a tag listed in the Tags sidebar).")
     for note in extra:
         md.extend(["", _escape_markdown(note)])
     text = text_document(title, facts, notes=extra)
@@ -716,7 +717,12 @@ def unlisted_region_lines(rows: Sequence[RegionRow]) -> List[str]:
     the report's columns, so the regions it drops can still be found (for
     example in the log).
     """
-    entries = list(rows)
+    if isinstance(rows, (str, bytes, bytearray)):
+        raise InputError("rows must be a sequence of RegionRow objects")
+    try:
+        entries = list(rows)
+    except TypeError:
+        raise InputError("rows must be a sequence of RegionRow objects") from None
     if not all(isinstance(entry, RegionRow) for entry in entries):
         raise InputError("rows must be RegionRow objects")
     if len(entries) <= MAX_REGION_ROWS:

@@ -473,3 +473,17 @@ def test_unlisted_region_lines_cover_exactly_the_rows_the_report_drops():
     assert report.unlisted_region_lines([]) == []
     with pytest.raises(InputError):
         report.unlisted_region_lines([object()])
+
+
+@pytest.mark.parametrize("bad", [None, 5, 1.5, "rows", b"rows", bytearray(b"rows")])
+def test_unlisted_region_lines_rejects_a_non_sequence_with_input_error(bad):
+    with pytest.raises(InputError, match="sequence of RegionRow"):
+        report.unlisted_region_lines(bad)
+
+
+def test_capped_region_note_says_where_the_other_rows_go_and_that_annotate_marks_mapped_starts():
+    count = report.MAX_REGION_ROWS + 7
+    found = tuple(Region(0x1000 + 0x100 * index, 0x80, 7.9, 7.95) for index in range(count))
+    _, text = report.regions_report("t", "src", 0x1000 + 0x100 * count, RegionScan(found, count, False), 1024, 7.2)
+    assert (f"Only the first {report.MAX_REGION_ROWS:,} of the {count:,} regions are listed here; the other 7 are "
+            "written to the log. Annotate marks every mapped region start with a comment") in " ".join(text.split())

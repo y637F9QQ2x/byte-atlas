@@ -296,6 +296,14 @@ def test_readme_settings_table_gives_every_key_with_its_title():
         assert f"| `{key}` | {properties['title']} | " in settings, key
 
 
+def test_readme_limitations_document_the_region_table_cap():
+    from byte_atlas.core import report
+
+    limitations = " ".join(_section(_readme(), "## Limitations").split())
+    assert (f"The region table of Show Report lists at most {report.MAX_REGION_ROWS:,} regions; the rest are "
+            "written to the Binary Ninja log") in limitations
+
+
 def test_readme_credits_prior_art():
     prior_art = _section(_readme(), "## Prior art")
     for name in ("binvis", "scurve", "Aldo Cortesi", "Cantor Dust", "Battelle", "Chris Domas", "Veles", "CodiLime",

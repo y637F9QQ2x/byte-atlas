@@ -682,6 +682,30 @@ def test_rows_past_the_report_cap_are_warned_about_and_logged(plugin, bn, monkey
                    for _, message, _ in bn.LOG)
 
 
+def test_rows_past_the_report_cap_are_logged_in_bounded_entries_that_cover_every_row(plugin, bn):
+    from byte_atlas.core.regions import Region
+
+    unlisted = 2 * plugin._UNLISTED_LOG_BATCH + 201
+    count = plugin.report.MAX_REGION_ROWS + unlisted
+    rows = [plugin.report.RegionRow(Region(0x1000 + 0x100 * index, 0x80, 7.9, 7.95), 0x1000 + 0x100 * index,
+                                    0x1000 + 0x100 * index) for index in range(count)]
+    bn.LOG.clear()
+    plugin._log_unlisted_regions("src", rows)
+    infos = [message for level, message, _ in bn.LOG if level == "info" and "not listed in the report" in message]
+    assert len(infos) == 3
+    first = plugin.report.MAX_REGION_ROWS + 1
+    assert f"(regions {first:,} to {first + plugin._UNLISTED_LOG_BATCH - 1:,} of {count:,})" in infos[0]
+    assert f"(regions {count - 200:,} to {count:,} of {count:,})" in infos[-1]
+    logged = []
+    for message in infos:
+        assert len(message) < 128 * 1024
+        lines = message.split("\n")
+        assert "Serial correlation" in lines[1]
+        assert len(lines) - 2 <= plugin._UNLISTED_LOG_BATCH
+        logged.extend(line.split()[0] for line in lines[2:])
+    assert logged == [f"{0x1000 + 0x100 * index:#x}" for index in range(plugin.report.MAX_REGION_ROWS, count)]
+
+
 def test_annotate_mentions_tag_errors(plugin, bn, monkeypatch):
     bv = _packed_view(bn)
     monkeypatch.setattr(bv, "create_tag_type", lambda name, icon: (_ for _ in ()).throw(RuntimeError("no")))

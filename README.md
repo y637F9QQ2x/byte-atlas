@@ -254,6 +254,8 @@ so.
 - Images are at most 1024 x 1024 pixels, and the map is shown in Binary
   Ninja's HTML report view: tiles give hover text and links, but there is no
   live, zoomable canvas inside the Binary Ninja window.
+- The region table of Show Report lists at most 2,000 regions; the rest are
+  written to the Binary Ninja log, at most 500 rows per log entry.
 - The PNG reader in `byte_atlas/core/png_reader.py` exists to check the
   output in the tests; it decodes only 8-bit RGB, non-interlaced PNG files.
 - The automated tests run the commands against a stub of the Binary Ninja API

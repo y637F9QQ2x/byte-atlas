@@ -774,6 +774,10 @@ def show_high_entropy_regions(bv: Any) -> _Job:
     return _start("high-entropy regions", work)
 
 
+#: Table rows per log entry when the rows past the report cap are written to the log.
+_UNLISTED_LOG_BATCH = 500
+
+
 def _log_unlisted_regions(label: str, rows: List[report.RegionRow]) -> None:
     """Warn when the report table drops rows, and write the dropped rows to the log so none is lost."""
     lines = report.unlisted_region_lines(rows)
@@ -782,7 +786,14 @@ def _log_unlisted_regions(label: str, rows: List[report.RegionRow]) -> None:
     unlisted = len(rows) - report.MAX_REGION_ROWS
     adapter.log_warn(f"{label}: the region report lists only the first {report.MAX_REGION_ROWS:,} of {len(rows):,} "
                      f"high-entropy regions; the other {unlisted:,} follow in the log")
-    adapter.log_info("\n".join([f"{label}: high-entropy regions not listed in the report:"] + lines))
+    # one bounded log entry per batch (the header repeated in each) instead of one multi-megabyte entry
+    header, body = lines[0], lines[1:]
+    for first in range(0, len(body), _UNLISTED_LOG_BATCH):
+        batch = body[first:first + _UNLISTED_LOG_BATCH]
+        start = report.MAX_REGION_ROWS + first + 1
+        end = report.MAX_REGION_ROWS + first + len(batch)
+        adapter.log_info("\n".join([f"{label}: high-entropy regions not listed in the report "
+                                    f"(regions {start:,} to {end:,} of {len(rows):,}):", header] + batch))
 
 
 def annotate_high_entropy_regions(bv: Any) -> _Job:
