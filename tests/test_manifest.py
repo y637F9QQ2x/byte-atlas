@@ -112,7 +112,7 @@ def test_no_personal_or_machine_paths_in_shipped_files():
 def test_version(manifest):
     from byte_atlas import __version__
 
-    assert manifest["version"] == "1.0.4" == __version__
+    assert manifest["version"] == "1.0.5" == __version__
     assert VERSION_RE.match(manifest["version"])
 
 
