@@ -42,9 +42,8 @@ including file overlays that no segment maps.
   git clone https://github.com/y637F9QQ2x/byte-atlas
   ```
 
-Requires Binary Ninja build 10601 or newer with Python 3. The plugin,
-including the analysis code in `byte_atlas/core/`, uses only the Python
-standard library.
+Requires Binary Ninja build 10601 or newer with Python 3. Apart from the
+Binary Ninja API, the plugin uses only the Python standard library.
 
 ## Usage
 
