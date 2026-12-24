@@ -1,8 +1,8 @@
 """Minimal stand-in for the Binary Ninja Python API, used only by the tests.
 
-Only the names Byte Atlas touches (plus the generic pieces every extension
-test suite here relies on) exist.  Signatures and enum values follow the
-Binary Ninja Python API; ``tests/test_api_conformance.py`` compares them with
+Only the names Byte Atlas touches (plus a few generic helpers) exist.
+Signatures and enum values follow the Binary Ninja Python API;
+``tests/test_api_conformance.py`` compares them with
 a local installation when one is available.  State that tests inspect
 (registered commands, settings, log lines, prompts, reports) lives on
 module-level containers; call :func:`_reset` between tests.
@@ -667,7 +667,7 @@ class FileMetadata:
 
 
 class BinaryView:
-    """``bytearray``-backed view (the spec's FakeBinaryView).
+    """``bytearray``-backed stand-in for ``BinaryView``.
 
     ``segments`` is a list of ``(address, bytes)`` pairs, optionally followed
     by the segment's file offset and its full length (a length beyond the
