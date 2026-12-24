@@ -1,56 +1,50 @@
 # Byte Atlas
 
-Hilbert-curve and entropy visualisation of binary data for Binary Ninja.
-
 Byte Atlas draws the bytes of a file, of a view's mapped segments or of a
-selection as a square image in which bytes that are close in the data stay
-close in the picture (a Hilbert-curve layout). Pixels are coloured by local
-entropy, byte class or byte value, sections and segments are outlined, and the
-map links back to addresses. It also draws a 256 x 256 byte-pair map, and
-finds, explains and annotates high-entropy regions (packed, compressed or
-encrypted data), including file overlays that no segment maps.
+selection as a square image inside Binary Ninja. The bytes are laid out along
+a Hilbert curve, so bytes that are close in the data stay close in the
+picture. It also draws a 256 x 256 byte-pair map, and it finds, explains and
+annotates high-entropy regions (packed, compressed or encrypted data),
+including file overlays that no segment maps.
 
 ## Features
 
-- Hilbert-curve maps of the raw file, the mapped segments or a selection,
-  coloured by local Shannon entropy, byte class or byte value. Section and
-  segment boundaries are outlined, and the report says where every piece of
-  the map comes from.
-- From the map to an address: the report cuts the map into tiles that show
-  their source range when you hover over them and go to their first address
-  when clicked; **Go to Pixel...** jumps to the address of one exact pixel.
-  From an address to the map: **Locate Current Address** draws a crosshair on
-  the pixel holding the cursor address.
-- Sources of any size: data is read in pieces, and maps of sources larger than
-  `byte_atlas.maxBytes` are built from evenly spaced samples, so the whole file
-  is always shown.
-- Entropy colours and region thresholds are corrected for the small-sample
-  bias of short windows, so encrypted data is fully red and scores the same
-  at any window or block size.
-- A high-entropy region report with byte-exact edges next to padding, the
+- Pixels are coloured by local Shannon entropy, byte class or byte value.
+  Section and segment boundaries are outlined, and the report says where
+  every piece of the map comes from.
+- The map links to addresses and back. Each tile of the map shows its source
+  range on hover and is a link to its first address; **Go to Pixel...** jumps
+  to the address of one exact pixel, and **Locate Current Address** draws a
+  crosshair on the pixel holding the cursor address.
+- Data is read in pieces. Maps of sources larger than `byte_atlas.maxBytes`
+  are built from evenly spaced samples that span the whole source.
+- Entropy colours and region scores are corrected for the small-sample bias
+  of short windows (see "How the images are built" and "High-entropy
+  regions").
+- The high-entropy region report gives byte-exact edges next to padding, the
   section and permissions of each region, whether code overlaps it, a
   chi-square test that tells encrypted from compressed data, and an
   entropy-against-offset chart.
 - Annotate comments and tags the regions as one undoable action and removes
   the annotations of earlier runs that no longer apply.
-- A 256 x 256 byte-pair (digraph) map with axis labels and the most frequent
+- The byte-pair (digraph) map has axis labels and lists the most frequent
   pairs.
 - Images are shown in HTML reports and can be saved as PNG files.
-- The analysis code in `byte_atlas/core/` uses only the Python standard library.
 
 ## Installation
 
-- **Extension Manager:** open `Plugins > Manage Extensions`, search for
-  `Byte Atlas` and install it (once it is listed there).
-- **Manually:** clone or unpack this repository into the Binary Ninja user
-  plugin folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+- From the Extension Manager: open `Plugins > Manage Extensions`, search for
+  `Byte Atlas` and install it.
+- By hand: clone or unpack this repository into the Binary Ninja user plugin
+  folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
 
   ```
   git clone https://github.com/y637F9QQ2x/byte-atlas
   ```
 
-Requires Binary Ninja build 10601 or newer with Python 3. There are no Python
-dependencies outside the standard library.
+Requires Binary Ninja build 10601 or newer with Python 3. The plugin,
+including the analysis code in `byte_atlas/core/`, uses only the Python
+standard library.
 
 ## Usage
 
@@ -147,39 +141,55 @@ Out-of-range values are clamped to these limits.
 
 ## How the images are built
 
-- **Layout.** An image of order k is n = 2^k pixels square. Every pixel covers
-  ceil(length / n^2) bytes (at least one): chunk i is drawn at position i of
-  the Hilbert curve.
-- **Large sources.** When the source is longer than `byte_atlas.maxBytes`, each
-  pixel is computed from maxBytes / pixels bytes taken from the middle of its
-  chunk, so the map still covers the whole source; the report says so. In
-  entropy maps a sample is never shorter than min(window, 256) bytes, because
-  the entropy of a few bytes says nothing about the data (one byte always
-  scores 0, four bytes nearly always score as random): such maps read up to
-  256 bytes per pixel (256 MiB at order 10), more than maxBytes, and the
-  report says how much was read. When that sample would hold a whole chunk,
-  every byte is read and the full window is used. A window longer than 256
-  bytes is shortened to the sample length when the budget is too small for
-  it, and the report warns about it.
-- **Entropy.** Shannon entropy of a window of w = max(window, bytes per pixel)
-  bytes centred on the pixel's chunk (moved inwards at the ends of the data,
-  shrunk to the whole input when the input is shorter, and at most 16 MiB,
-  taken from the middle of longer chunks). Short windows of
-  random data cannot hold every byte value equally often, so they measure less
-  than 8 bits per byte: about 7.17 for 256 bytes and 7.81 for 1024 bytes. The
-  entropy is therefore divided by the exact expected entropy of w random bytes
-  (capped at 1) and coloured linearly from blue (0) to green (0.5) to red (1):
-  encrypted data is fully red at any window size. The legend gives the
-  corresponding bits per byte.
-- **Byte class.** The most common class among the chunk's bytes; ties go to
-  the lower class in the order zero, printable, control, high, 0xFF. With
-  `byte_atlas.classBlend` the class colours are mixed by their share.
-- **Byte value.** The mean byte value of the chunk as a grey level.
-- **Byte-pair map.** For every adjacent pair (a, b) the pixel in row a and
-  column b is black when the pair never occurs, otherwise on a black, red,
-  yellow, white ramp of log(1 + count) / log(1 + highest count). Each byte
-  value is 2 x 2 pixels in the report, with labels every 0x20. Sources larger
-  than `byte_atlas.maxBytes` are counted in evenly spaced samples.
+### Layout
+
+An image of order k is n = 2^k pixels square. Every pixel covers
+ceil(length / n^2) bytes (at least one): chunk i is drawn at position i of
+the Hilbert curve.
+
+### Large sources
+
+When the source is longer than `byte_atlas.maxBytes`, each pixel is computed
+from maxBytes / pixels bytes taken from the middle of its chunk, so the map
+still covers the whole source; the report says so. In entropy maps a sample
+is never shorter than min(window, 256) bytes, because the entropy of a few
+bytes says nothing about the data (one byte always scores 0, four bytes
+nearly always score as random): such maps read up to 256 bytes per pixel
+(256 MiB at order 10), more than maxBytes, and the report says how much was
+read. When that sample would hold a whole chunk, every byte is read and the
+full window is used. A window longer than 256 bytes is shortened to the
+sample length when the budget is too small for it, and the report warns
+about it.
+
+### Entropy
+
+Each pixel shows the Shannon entropy of a window of w = max(window, bytes per
+pixel) bytes centred on the pixel's chunk. The window is moved inwards at the
+ends of the data, shrunk to the whole input when the input is shorter, and
+limited to 16 MiB taken from the middle of longer chunks. Short windows of
+random data cannot hold every byte value equally often, so they measure less
+than 8 bits per byte: about 7.17 for 256 bytes and 7.81 for 1024 bytes. The
+entropy is therefore divided by the exact expected entropy of w random bytes
+(capped at 1) and coloured linearly from blue (0) to green (0.5) to red (1):
+encrypted data is fully red at any window size. The legend gives the
+corresponding bits per byte.
+
+### Byte class
+
+A pixel takes the most common class among the chunk's bytes; ties go to the
+lower class in the order zero, printable, control, high, 0xFF. With
+`byte_atlas.classBlend` the class colours are mixed by their share.
+
+### Byte value
+
+A pixel shows the mean byte value of the chunk as a grey level.
+
+### Byte-pair map
+
+For every adjacent pair (a, b) the pixel in row a and column b is black when
+the pair never occurs, otherwise on a black, red, yellow, white ramp of
+log(1 + count) / log(1 + highest count). Each byte value is 2 x 2 pixels in
+the report, with labels every 0x20.
 
 ## High-entropy regions
 
@@ -369,7 +379,7 @@ python -m coverage report
 ```
 
 The last command fails when the line and branch coverage of `byte_atlas/core/`
-is below 90 % (`fail_under` in `pyproject.toml`). When Pillow is installed it
+is below 90% (`fail_under` in `pyproject.toml`). When Pillow is installed it
 is used for extra cross-checks of the PNG files. The tests generate all of
 their data themselves: PNG files are built from the PNG specification, the
 Hilbert curve is compared with an independent construction (a turtle
@@ -388,11 +398,11 @@ Optional environment variables:
 Two parts of this repository rely on material that Vector 35 publishes, with
 thanks; neither is part of the plugin itself:
 
-* `.github/workflows/release.yml` is the release workflow of
+- `.github/workflows/release.yml` is the release workflow of
   [Vector35/sample_plugin](https://github.com/Vector35/sample_plugin) (MIT
   License), copied unmodified as its header invites. Its notice is in
   `.github/PROVENANCE.md`.
-* The stand-in in `tests/fake_binaryninja/` was written for these tests and
+- The stand-in in `tests/fake_binaryninja/` was written for these tests and
   contains no code of Binary Ninja, but it repeats the names, signatures and
   enumeration values of the Binary Ninja Python API
   ([Vector35/binaryninja-api](https://github.com/Vector35/binaryninja-api),
